@@ -20,7 +20,7 @@ def register_phase3_tools(registry: ToolRegistry) -> None:
             risk_evaluator=lambda kw: RiskLevel.HIGH if str(kw.get("action", "")).strip().lower() == "close" else RiskLevel.LOW,
         ),
         ToolDefinition("click_ui_element", "Click a button, link, or video title ALREADY VISIBLE in the current tab/window (use for 'open this video', 'play this', 'click ...'; stays in current tab)", RiskLevel.LOW, windows_control.click_ui_element),
-        ToolDefinition("control_volume", "Mute, unmute, increase, or decrease system volume", RiskLevel.LOW, windows_control.control_volume),
+        ToolDefinition("control_volume", "Mute, unmute, increase, or decrease system volume", RiskLevel.LOW, windows_control.control_volume, allow_remote=True),
         ToolDefinition("type_text", "Type text into the currently focused window", RiskLevel.MEDIUM, windows_control.type_text),
         ToolDefinition("press_hotkey", "Press a keyboard shortcut such as ctrl+c or alt+tab", RiskLevel.MEDIUM, windows_control.press_hotkey),
         ToolDefinition("mouse_click", "Click the mouse at optional (x, y) coordinates", RiskLevel.MEDIUM, windows_control.mouse_click),

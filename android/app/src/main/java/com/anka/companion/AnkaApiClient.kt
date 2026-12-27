@@ -1,5 +1,6 @@
 package com.anka.companion
 
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -13,6 +14,7 @@ data class SystemStatus(
     val app: String,
     val status: String,
     val state: String,
+    val deviceName: String,
     val allowlistedControls: List<String>,
 )
 
@@ -28,38 +30,38 @@ class AnkaApiClient {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private fun ensureTailscaleHttps(config: PairingConfig) {
-        if (!PairingValidator.isTailscaleHttpsUrl(config.baseUrl)) {
+    private fun ensureTailscaleHttps(baseUrl: String) {
+        if (!PairingValidator.isTailscaleHttpsUrl(baseUrl)) {
             throw IllegalArgumentException("HTTPS over Tailscale is required.")
         }
     }
 
-    suspend fun fetchSystemStatus(config: PairingConfig): Result<SystemStatus> = withContext(Dispatchers.IO) {
+    suspend fun requestPair(invite: QrPairingInvite): Result<PairedDeviceConfig> = withContext(Dispatchers.IO) {
         try {
-            ensureTailscaleHttps(config)
+            ensureTailscaleHttps(invite.baseUrl)
+            val pubB64 = KeystoreAuth.getPublicKeyBase64()
+            val bodyJson = JSONObject()
+                .put("code", invite.code)
+                .put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                .put("public_key_b64", pubB64)
+                .toString()
             val req = Request.Builder()
-                .url("${config.baseUrl.trimEnd('/')}/system_status")
-                .header("Authorization", "Bearer ${config.token}")
-                .get()
+                .url("${invite.baseUrl.trimEnd('/')}/pair/request")
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             http.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: unauthorized or unreachable."))
+                    val detail = runCatching { JSONObject(raw).optString("detail") }.getOrDefault("")
+                    return@withContext Result.failure(RuntimeException(detail.ifBlank { "Pair rejected (HTTP ${resp.code})" }))
                 }
                 val obj = JSONObject(raw)
-                val arr = obj.optJSONArray("allowlisted_controls")
-                val ctrls = buildList {
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) add(arr.optString(i))
-                    }
-                }
                 Result.success(
-                    SystemStatus(
-                        app = obj.optString("app", "ANKA"),
-                        status = obj.optString("status", "unknown"),
-                        state = obj.optString("state", "idle"),
-                        allowlistedControls = ctrls,
+                    PairedDeviceConfig(
+                        baseUrl = invite.baseUrl.trimEnd('/'),
+                        deviceId = obj.getString("device_id"),
+                        verificationCode = obj.getString("verification_code"),
+                        approved = obj.optBoolean("approved", false),
                     ),
                 )
             }
@@ -68,101 +70,231 @@ class AnkaApiClient {
         }
     }
 
-    suspend fun sendControl(config: PairingConfig, action: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun checkPairStatus(dev: PairedDeviceConfig): Result<Boolean> = withContext(Dispatchers.IO) {
         try {
-            ensureTailscaleHttps(config)
-            val bodyJson = JSONObject().put("action", action.trim().lowercase()).toString()
+            ensureTailscaleHttps(dev.baseUrl)
             val req = Request.Builder()
-                .url("${config.baseUrl.trimEnd('/')}/control")
-                .header("Authorization", "Bearer ${config.token}")
-                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: control rejected by server."))
-                }
-                Result.success("Control '$action' sent.")
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun sendCommand(config: PairingConfig, command: String): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            ensureTailscaleHttps(config)
-            val bodyJson = JSONObject().put("command", command).toString()
-            val req = Request.Builder()
-                .url("${config.baseUrl.trimEnd('/')}/command")
-                .header("Authorization", "Bearer ${config.token}")
-                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: command rejected by server."))
-                }
-                Result.success("Sent to PC (only LOW-risk allowlisted actions run remotely).")
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun fetchMissedAlerts(config: PairingConfig, sinceId: Int): Result<Pair<List<MissedAlert>, Int>> = withContext(Dispatchers.IO) {
-        try {
-            ensureTailscaleHttps(config)
-            val req = Request.Builder()
-                .url("${config.baseUrl.trimEnd('/')}/alerts?since_id=$sinceId")
-                .header("Authorization", "Bearer ${config.token}")
+                .url("${dev.baseUrl}/pair/status?device_id=${dev.deviceId}")
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: failed to fetch missed alerts."))
+                    return@withContext Result.failure(RuntimeException("Device not paired or removed (HTTP ${resp.code})."))
                 }
-                val obj = JSONObject(raw)
-                val arr = obj.optJSONArray("alerts")
-                val alerts = buildList {
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val item = arr.getJSONObject(i)
-                            add(
-                                MissedAlert(
-                                    id = item.optInt("id", 0),
-                                    timestamp = item.optString("timestamp", ""),
-                                    message = item.optString("message", ""),
-                                ),
-                            )
-                        }
-                    }
-                }
-                Result.success(alerts to obj.optInt("latest_id", sinceId))
+                Result.success(JSONObject(raw).optBoolean("approved", false))
             }
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    suspend fun sendChat(config: PairingConfig, message: String): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            ensureTailscaleHttps(config)
-            val bodyJson = JSONObject().put("command", message).toString()
-            val req = Request.Builder()
-                .url("${config.baseUrl.trimEnd('/')}/chat")
-                .header("Authorization", "Bearer ${config.token}")
-                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: token may be invalid or revoked."))
+    private fun obtainSessionSync(dev: PairedDeviceConfig, store: SecureTokenStore): String {
+        store.loadValidSession()?.let { return it }
+        ensureTailscaleHttps(dev.baseUrl)
+
+        val chalBody = JSONObject().put("device_id", dev.deviceId).toString()
+        val chalReq = Request.Builder()
+            .url("${dev.baseUrl}/auth/challenge")
+            .post(chalBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val nonce = http.newCall(chalReq).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw RuntimeException("Challenge failed (HTTP ${resp.code}): device not approved or removed.")
+            JSONObject(raw).getString("nonce")
+        }
+
+        val sigB64 = KeystoreAuth.signChallenge(nonce, dev.deviceId)
+        val sessBody = JSONObject()
+            .put("device_id", dev.deviceId)
+            .put("nonce", nonce)
+            .put("signature_b64", sigB64)
+            .toString()
+        val sessReq = Request.Builder()
+            .url("${dev.baseUrl}/auth/session")
+            .post(sessBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return http.newCall(sessReq).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw RuntimeException("Session exchange failed (HTTP ${resp.code}).")
+            val obj = JSONObject(raw)
+            val tok = obj.getString("session_token")
+            val exp = obj.optInt("expires_in", 900)
+            store.saveSession(tok, exp)
+            tok
+        }
+    }
+
+    private fun executeAuthed(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        buildReq: (String) -> Request,
+    ): String {
+        var session = obtainSessionSync(dev, store)
+        http.newCall(buildReq(session)).execute().use { resp ->
+            if (resp.code == 401 || resp.code == 403) {
+                store.clearSession()
+                session = obtainSessionSync(dev, store)
+                http.newCall(buildReq(session)).execute().use { retry ->
+                    val raw = retry.body?.string().orEmpty()
+                    if (!retry.isSuccessful) throw RuntimeException("HTTP ${retry.code}: unauthorized or removed.")
+                    return raw
                 }
-                val reply = JSONObject(raw).optString("reply", "")
-                Result.success(reply.ifBlank { "(Empty reply)" })
             }
-        } catch (e: Exception) {
-            Result.failure(e)
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}: request failed.")
+            return raw
+        }
+    }
+
+    suspend fun fetchSystemStatus(dev: PairedDeviceConfig, store: SecureTokenStore): Result<SystemStatus> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val raw = executeAuthed(dev, store) { tok ->
+                    Request.Builder()
+                        .url("${dev.baseUrl}/system_status")
+                        .header("Authorization", "Bearer $tok")
+                        .header("X-Device-Id", dev.deviceId)
+                        .get()
+                        .build()
+                }
+                val obj = JSONObject(raw)
+                val arr = obj.optJSONArray("allowlisted_controls")
+                val ctrls = buildList {
+                    if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
+                }
+                SystemStatus(
+                    app = obj.optString("app", "ANKA"),
+                    status = obj.optString("status", "unknown"),
+                    state = obj.optString("state", "idle"),
+                    deviceName = obj.optString("device_name", ""),
+                    allowlistedControls = ctrls,
+                )
+            }
+        }
+
+    suspend fun sendChat(dev: PairedDeviceConfig, store: SecureTokenStore, message: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = JSONObject().put("command", message).toString()
+                val raw = executeAuthed(dev, store) { tok ->
+                    Request.Builder()
+                        .url("${dev.baseUrl}/chat")
+                        .header("Authorization", "Bearer $tok")
+                        .header("X-Device-Id", dev.deviceId)
+                        .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                }
+                JSONObject(raw).optString("reply", "").ifBlank { "(Empty reply)" }
+            }
+        }
+
+    suspend fun fetchTasks(dev: PairedDeviceConfig, store: SecureTokenStore): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val raw = executeAuthed(dev, store) { tok ->
+                    Request.Builder()
+                        .url("${dev.baseUrl}/tasks")
+                        .header("Authorization", "Bearer $tok")
+                        .header("X-Device-Id", dev.deviceId)
+                        .get()
+                        .build()
+                }
+                JSONObject(raw).optString("tasks", "")
+            }
+        }
+
+    suspend fun fetchReminders(dev: PairedDeviceConfig, store: SecureTokenStore): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val raw = executeAuthed(dev, store) { tok ->
+                    Request.Builder()
+                        .url("${dev.baseUrl}/reminders")
+                        .header("Authorization", "Bearer $tok")
+                        .header("X-Device-Id", dev.deviceId)
+                        .get()
+                        .build()
+                }
+                JSONObject(raw).optString("reminders", "")
+            }
+        }
+
+    suspend fun sendCommand(dev: PairedDeviceConfig, store: SecureTokenStore, command: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = JSONObject().put("command", command).toString()
+                val raw = executeAuthed(dev, store) { tok ->
+                    Request.Builder()
+                        .url("${dev.baseUrl}/command")
+                        .header("Authorization", "Bearer $tok")
+                        .header("X-Device-Id", dev.deviceId)
+                        .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                }
+                JSONObject(raw).optString("result", "").ifBlank { "Sent to PC." }
+            }
+        }
+
+    suspend fun sendControl(dev: PairedDeviceConfig, store: SecureTokenStore, action: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = JSONObject().put("action", action.trim().lowercase()).toString()
+                executeAuthed(dev, store) { tok ->
+                    Request.Builder()
+                        .url("${dev.baseUrl}/control")
+                        .header("Authorization", "Bearer $tok")
+                        .header("X-Device-Id", dev.deviceId)
+                        .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                }
+                "Control '$action' sent."
+            }
+        }
+
+    suspend fun fetchMissedAlerts(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        sinceId: Int,
+    ): Result<Pair<List<MissedAlert>, Int>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/alerts?since_id=$sinceId")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .get()
+                    .build()
+            }
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("alerts")
+            val alerts = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        add(
+                            MissedAlert(
+                                id = item.optInt("id", 0),
+                                timestamp = item.optString("timestamp", ""),
+                                message = item.optString("message", ""),
+                            ),
+                        )
+                    }
+                }
+            }
+            alerts to obj.optInt("latest_id", sinceId)
+        }
+    }
+
+    suspend fun unpairOnServer(dev: PairedDeviceConfig, store: SecureTokenStore) = withContext(Dispatchers.IO) {
+        runCatching {
+            executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/pair/unpair")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
         }
     }
 }

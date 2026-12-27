@@ -17,22 +17,48 @@ class SecureTokenStore(context: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
     )
 
-    fun save(config: PairingConfig) {
+    fun saveDevice(config: PairedDeviceConfig) {
         prefs.edit()
             .putString("base_url", config.baseUrl)
-            .putString("token", config.token)
-            .putString("phone_id", config.phoneId)
+            .putString("device_id", config.deviceId)
+            .putString("verification_code", config.verificationCode)
+            .putBoolean("approved", config.approved)
             .apply()
     }
 
-    fun load(): PairingConfig? {
+    fun loadDevice(): PairedDeviceConfig? {
         val url = prefs.getString("base_url", null)?.trim().orEmpty()
-        val tok = prefs.getString("token", null)?.trim().orEmpty()
-        val pid = prefs.getString("phone_id", "")?.trim().orEmpty()
-        if (url.isEmpty() || tok.isEmpty() || !PairingValidator.isTailscaleHttpsUrl(url)) {
+        val devId = prefs.getString("device_id", null)?.trim().orEmpty()
+        val vcode = prefs.getString("verification_code", null)?.trim().orEmpty()
+        val approved = prefs.getBoolean("approved", false)
+        if (url.isEmpty() || devId.isEmpty() || !PairingValidator.isTailscaleHttpsUrl(url)) {
             return null
         }
-        return PairingConfig(baseUrl = url, token = tok, phoneId = pid)
+        return PairedDeviceConfig(
+            baseUrl = url,
+            deviceId = devId,
+            verificationCode = vcode,
+            approved = approved,
+        )
+    }
+
+    fun saveSession(token: String, expiresInSeconds: Int) {
+        val expMs = System.currentTimeMillis() + (expiresInSeconds * 1000L) - 10_000L
+        prefs.edit()
+            .putString("session_token", token)
+            .putLong("session_expires_at", expMs)
+            .apply()
+    }
+
+    fun loadValidSession(): String? {
+        val tok = prefs.getString("session_token", null)?.trim().orEmpty()
+        val exp = prefs.getLong("session_expires_at", 0L)
+        if (tok.isEmpty() || System.currentTimeMillis() >= exp) return null
+        return tok
+    }
+
+    fun clearSession() {
+        prefs.edit().remove("session_token").remove("session_expires_at").apply()
     }
 
     fun isAlertsEnabled(): Boolean = prefs.getBoolean("alerts_enabled", false)

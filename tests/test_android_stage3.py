@@ -1,17 +1,23 @@
 """Tests for Task 11 Stage 3: Missed-alerts backlog, reconnect delivery, and Android manifest."""
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
+from mobile.pairing import DevicePairingManager
 from mobile.server import MobileBridge, MobileServerManager
-from mobile.tokens import PhoneTokenStore
 
 
 def test_missed_alerts_backlog_http_and_ws_reconnect(tmp_path) -> None:
-    store = PhoneTokenStore(db_path=tmp_path / "phones.db")
-    _phone, tok = store.issue_token("Pixel 8")
+    pm = DevicePairingManager(db_path=tmp_path / "pair.db")
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_b64 = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    ).decode("ascii")
 
     bridge = MobileBridge(
         on_command=lambda _: None,
@@ -19,25 +25,30 @@ def test_missed_alerts_backlog_http_and_ws_reconnect(tmp_path) -> None:
         get_status=lambda: {"state": "idle"},
         on_mobile_chat=lambda msg: msg,
     )
-    mgr = MobileServerManager(bridge, lambda: "", phone_token_store=store)
+    mgr = MobileServerManager(bridge, pairing_manager=pm)
     client = TestClient(mgr._app)
 
-    # Emit 2 alerts while phone is disconnected
+    code = pm.create_pairing_code()
+    dev_id = client.post("/pair/request", json={"code": code, "device_name": "Pixel 8", "public_key_b64": pub_b64}).json()["device_id"]
+    pm.approve_device(dev_id)
+    nonce = client.post("/auth/challenge", json={"device_id": dev_id}).json()["nonce"]
+    sig = base64.b64encode(priv.sign(f"{nonce}:{dev_id}".encode("utf-8"), ec.ECDSA(hashes.SHA256()))).decode("ascii")
+    sess = client.post("/auth/session", json={"device_id": dev_id, "nonce": nonce, "signature_b64": sig}).json()["session_token"]
+    headers = {"Authorization": f"Bearer {sess}", "X-Device-Id": dev_id}
+
     mgr.broadcast_message("PC Alert: Battery is low (15%).")
     mgr.broadcast_message("PC Alert: A download finished.")
 
-    # /alerts requires auth
     assert client.get("/alerts").status_code == 401
-    r1 = client.get("/alerts?since_id=0", headers={"Authorization": f"Bearer {tok}"})
+    r1 = client.get("/alerts?since_id=0", headers=headers)
     assert r1.status_code == 200
     data1 = r1.json()
     assert data1["latest_id"] == 2
     assert len(data1["alerts"]) == 2
     assert "Battery" in data1["alerts"][0]["message"]
 
-    # Emit a 3rd alert, then reconnect WebSocket with since_id=1 -> receives #2 and #3
     mgr.broadcast_message("PC Alert: Memory (RAM) usage is high (92%).")
-    with client.websocket_connect(f"/ws?token={tok}&since_id=1") as ws:
+    with client.websocket_connect(f"/ws?token={sess}&device_id={dev_id}&since_id=1") as ws:
         msg2 = ws.receive_json()
         msg3 = ws.receive_json()
         assert msg2["type"] == "alert" and msg2["id"] == 2

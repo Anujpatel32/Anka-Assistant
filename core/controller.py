@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QMessageBox
 
+from ai.context import ConversationContext
 from ai.generator import ResponseGenerator
 from ai.provider import AIProvider, AIProviderError, FallbackProvider, GroqProvider, NvidiaProvider
 from ai.tools import ToolDefinition, ToolRegistry
@@ -31,8 +32,8 @@ from integrations.registry import register_phase6_tools
 from integrations.whatsapp import cancel_whatsapp_draft, confirm_send_whatsapp, prepare_whatsapp_message
 from memory.learner import MemoryManager
 from memory.tools import register_memory_tools
+from mobile.pairing import DevicePairingManager
 from mobile.server import MobileBridge, MobileServerManager
-from mobile.tokens import PhoneTokenStore
 from core.events import OrbState
 from interface.chat_panel import ChatPanel
 from interface.orb_widget import RedOrbWidget
@@ -140,16 +141,17 @@ class AnkaController(QObject):
             on_notify=self._proactive_alert.emit,
         )
         self._context_mgr = ContextManager(self._cm)
-        self._phone_tokens = PhoneTokenStore()
+        self._pairing_mgr = DevicePairingManager()
         self._mobile_server = MobileServerManager(
             bridge=MobileBridge(
                 on_command=self._mobile_command.emit,
                 on_control=self._mobile_control.emit,
                 get_status=lambda: {"state": self.orb.state.value},
-                on_mobile_chat=lambda msg: self._generator.generate_stream(user_text=msg),
+                on_mobile_chat=self.handle_phone_chat,
+                on_list_tasks=lambda: self._tools.execute("list_tasks", origin="remote"),
+                on_list_reminders=lambda: self._tools.execute("list_reminders", origin="remote"),
             ),
-            token_provider=CredentialStore.get_or_create_mobile_token,
-            phone_token_store=self._phone_tokens,
+            pairing_manager=self._pairing_mgr,
         )
         if cfg.mobile.enabled:
             host = "0.0.0.0" if cfg.mobile.bind_lan else "127.0.0.1"
@@ -166,6 +168,11 @@ class AnkaController(QObject):
         api_key = CredentialStore.get_nvidia_api_key() or ""
         provider = self._build_ai_provider()
         self._generator = ResponseGenerator(config_manager=self._cm, provider=provider)
+        self._phone_generator = ResponseGenerator(
+            config_manager=self._cm,
+            provider=provider,
+            context=ConversationContext(max_turns=10),
+        )
         self._voice.set_barge_in_callback(self._barge_in_triggered.emit)
         self._voice.tts.set_callbacks(
             on_start=lambda: self._state_changed.emit(OrbState.SPEAKING),
@@ -290,6 +297,8 @@ class AnkaController(QObject):
             voice_pipeline=self._voice,
             memory_manager=self._memory_mgr,
             audit_store=self._audit,
+            pairing_manager=self._pairing_mgr,
+            mobile_server=self._mobile_server,
             parent=self.chat if self.chat.isVisible() else None,
         )
         dlg.settings_saved.connect(self._reload_after_settings)
@@ -310,7 +319,9 @@ class AnkaController(QObject):
 
     def _reload_after_settings(self) -> None:
         cfg = self._cm.config
-        self._generator.set_provider(self._build_ai_provider())
+        provider = self._build_ai_provider()
+        self._generator.set_provider(provider)
+        self._phone_generator.set_provider(provider)
         self._voice.apply_config()
         self.orb.set_always_on_top(cfg.ui.always_on_top)
         self._mobile_server.stop()
@@ -372,6 +383,19 @@ class AnkaController(QObject):
         if not approved:
             self._system_note.emit(reason)
         return approved
+
+    def handle_phone_chat(self, message: str) -> str:
+        """Isolated phone chat using its own context (no PC memory, screen, email, or docs)."""
+        cleaned = (message or "").strip()
+        if not cleaned:
+            return ""
+        return self._phone_generator.generate_stream(
+            user_text=cleaned,
+            extra_context=(
+                "Phone chat mode: respond concisely using only this phone conversation. "
+                "You have no access to PC memory, screen, emails, or documents."
+            ),
+        )
 
     def handle_mobile_command(self, text: str) -> None:
         """Handle a command originating from the mobile companion (remote origin)."""
@@ -437,10 +461,20 @@ class AnkaController(QObject):
                 return
 
             try:
-                app_ctx = self._context_mgr.build_context_for_query(cleaned)
-                mem_ctx = self._memory_mgr.build_memory_context(cleaned)
+                if resolved_origin == "local":
+                    app_ctx = self._context_mgr.build_context_for_query(cleaned)
+                    mem_ctx = self._memory_mgr.build_memory_context(cleaned)
+                    tool_docs = self._tool_docs
+                else:
+                    app_ctx = ""
+                    mem_ctx = ""
+                    tool_docs = "\n".join(
+                        f"- {t.name} ({t.risk.value}): {t.description}"
+                        for t in self._tools.list_tools()
+                        if t.allow_remote
+                    )
                 extra_parts = [
-                    f"Available PC tools:\n{self._tool_docs}\n"
+                    f"Available PC tools:\n{tool_docs}\n"
                     'To run a single tool, reply ONLY with [[TOOL_CALL]]{"tool": "<name>", "args": {...}}[[/TOOL_CALL]].\n'
                     'For multi-step tasks, reply ONLY with [[TASK_PLAN]]{"goal": "<goal>", "steps": [{"description": "<step>", "tool": "<name>", "args": {...}}]}[[/TASK_PLAN]].'
                 ]
@@ -687,8 +721,6 @@ class AnkaController(QObject):
 
     def _on_ai_finished(self, reply: str) -> None:
         self.chat.end_assistant_message()
-        if reply:
-            self._mobile_server.broadcast_message(f"ANKA: {reply}")
         if reply and self._cm.config.voice.enabled and not self._voice.is_paused:
             self._voice.speak(reply)
         else:

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from ai.tools import ToolDefinition, ToolRegistry
 from core.controller import AnkaController
+from mobile.pairing import DevicePairingManager
 from mobile.server import MobileBridge, create_mobile_app
 from security.permissions import ActionRequest, PermissionManager, RiskLevel
 from tasks.engine import PlanStep, TaskEngine, TaskPlan
@@ -23,8 +24,8 @@ def test_unknown_or_default_origin_counts_as_remote_and_denies_medium_high(tmp_p
     # Explicit unknown origin also counts as remote
     assert pm.authorize(ActionRequest("med_tool", "medium", RiskLevel.MEDIUM, origin="unknown")) is False
     assert pm.authorize(ActionRequest("high_tool", "high", RiskLevel.HIGH, origin="")) is False
-    # LOW risk is allowed remotely
-    assert pm.authorize(ActionRequest("low_tool", "low", RiskLevel.LOW, origin="remote")) is True
+    # Allowlisted LOW risk is allowed remotely
+    assert pm.authorize(ActionRequest("low_tool", "low", RiskLevel.LOW, origin="remote", allow_remote=True)) is True
     # PC voice/confirm callback must NEVER be called for remote/unknown requests
     confirm_cb.assert_not_called()
 
@@ -40,7 +41,7 @@ def test_tool_registry_defaults_to_remote_and_blocks_medium_high() -> None:
     reg = ToolRegistry(pm)
     ran = []
 
-    reg.register(ToolDefinition("low_op", "low", RiskLevel.LOW, lambda: ran.append("low") or "ok"))
+    reg.register(ToolDefinition("low_op", "low", RiskLevel.LOW, lambda: ran.append("low") or "ok", allow_remote=True))
     reg.register(ToolDefinition("med_op", "med", RiskLevel.MEDIUM, lambda: ran.append("med") or "ok"))
     reg.register(ToolDefinition("high_op", "high", RiskLevel.HIGH, lambda: ran.append("high") or "ok"))
 
@@ -61,7 +62,7 @@ def test_task_engine_remote_plan_blocks_medium_and_high_steps(tmp_path) -> None:
     reg = ToolRegistry(pm)
     ran = []
 
-    reg.register(ToolDefinition("step_low", "low", RiskLevel.LOW, lambda: ran.append("low") or "done-low"))
+    reg.register(ToolDefinition("step_low", "low", RiskLevel.LOW, lambda: ran.append("low") or "done-low", allow_remote=True))
     reg.register(ToolDefinition("step_med", "med", RiskLevel.MEDIUM, lambda: ran.append("med") or "done-med"))
     reg.register(ToolDefinition("step_high", "high", RiskLevel.HIGH, lambda: ran.append("high") or "done-high"))
 
@@ -142,10 +143,14 @@ def test_phone_message_cannot_approve_pending_pc_confirmation() -> None:
     ctrl._execute_confirmed_pending.assert_not_called()
 
 
-def test_mobile_endpoints_command_ws_and_chat_are_remote_and_cannot_run_medium_high() -> None:
+def test_mobile_endpoints_command_ws_and_chat_are_remote_and_cannot_run_medium_high(tmp_path) -> None:
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
     confirm_cb = MagicMock(return_value=True)
-    pm = PermissionManager(confirm_callback=confirm_cb)
-    reg = ToolRegistry(pm)
+    pm_sec = PermissionManager(confirm_callback=confirm_cb)
+    reg = ToolRegistry(pm_sec)
     ran = []
     reg.register(ToolDefinition("run_powershell", "Run PS", RiskLevel.HIGH, lambda command="": ran.append(command) or "ran"))
 
@@ -163,23 +168,36 @@ def test_mobile_endpoints_command_ws_and_chat_are_remote_and_cannot_run_medium_h
         get_status=lambda: {"state": "idle"},
         on_mobile_chat=lambda msg: f"chat-only: {msg}",
     )
-    app = create_mobile_app(bridge, lambda: "secret-tok")
+    pair_mgr = DevicePairingManager(db_path=tmp_path / "pair.db")
+    app = create_mobile_app(bridge, pairing_manager=pair_mgr)
     client = TestClient(app)
 
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_b64 = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    ).decode("ascii")
+    code = pair_mgr.create_pairing_code()
+    dev_id = client.post("/pair/request", json={"code": code, "device_name": "Phone", "public_key_b64": pub_b64}).json()["device_id"]
+    pair_mgr.approve_device(dev_id)
+    nonce = client.post("/auth/challenge", json={"device_id": dev_id}).json()["nonce"]
+    sig = base64.b64encode(priv.sign(f"{nonce}:{dev_id}".encode("utf-8"), ec.ECDSA(hashes.SHA256()))).decode("ascii")
+    sess = client.post("/auth/session", json={"device_id": dev_id, "nonce": nonce, "signature_b64": sig}).json()["session_token"]
+    headers = {"Authorization": f"Bearer {sess}", "X-Device-Id": dev_id}
+
     # /command cannot run HIGH tool
-    r1 = client.post("/command", json={"command": "rm -rf"}, headers={"Authorization": "Bearer secret-tok"})
+    r1 = client.post("/command", json={"command": "rm -rf"}, headers=headers)
     assert r1.status_code == 200
     assert ran == []
     assert broadcasts and "PC" in broadcasts[-1]
 
     # /chat is conversational only and cannot run tools
-    r2 = client.post("/chat", json={"command": "delete everything"}, headers={"Authorization": "Bearer secret-tok"})
+    r2 = client.post("/chat", json={"command": "delete everything"}, headers=headers)
     assert r2.status_code == 200
     assert r2.json()["reply"].startswith("chat-only:")
     assert ran == []
 
     # /ws command cannot run HIGH tool
-    with client.websocket_connect("/ws?token=secret-tok") as ws:
+    with client.websocket_connect(f"/ws?token={sess}&device_id={dev_id}") as ws:
         ws.send_json({"type": "command", "command": "whoami"})
         ws.send_json({"type": "mobile_chat", "command": "hello"})
         reply = ws.receive_text()

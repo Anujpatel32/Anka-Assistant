@@ -207,7 +207,7 @@ def test_duplicate_tool_call_dedup_and_secret_redaction() -> None:
     for _ in range(3):
         if sig not in executed:
             executed.add(sig)
-            reg.execute("search_emails", query="morning")
+            reg.execute("search_emails", origin="local", query="morning")
     assert calls["count"] == 1
 
     # Secret redaction

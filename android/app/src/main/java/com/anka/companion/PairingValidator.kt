@@ -2,10 +2,16 @@ package com.anka.companion
 
 import java.net.URI
 
-data class PairingConfig(
+data class QrPairingInvite(
     val baseUrl: String,
-    val token: String,
-    val phoneId: String = "",
+    val code: String,
+)
+
+data class PairedDeviceConfig(
+    val baseUrl: String,
+    val deviceId: String,
+    val verificationCode: String,
+    val approved: Boolean,
 )
 
 object PairingValidator {
@@ -32,7 +38,7 @@ object PairingValidator {
         return false
     }
 
-    fun parsePairingQr(rawValue: String): PairingConfig? {
+    fun parsePairingQr(rawValue: String): QrPairingInvite? {
         val trimmed = rawValue.trim()
         val uri = try {
             URI(trimmed)
@@ -56,9 +62,8 @@ object PairingValidator {
             }
             .toMap()
 
-        val token = params["token"]?.trim().orEmpty()
-        if (token.isEmpty()) return null
-        val phoneId = params["phone_id"]?.trim().orEmpty()
-        return PairingConfig(baseUrl = base, token = token, phoneId = phoneId)
+        val code = params["code"]?.trim().orEmpty()
+        if (code.isEmpty()) return null
+        return QrPairingInvite(baseUrl = base, code = code)
     }
 }

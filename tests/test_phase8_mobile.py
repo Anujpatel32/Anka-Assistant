@@ -1,14 +1,34 @@
-"""Tests for Phase 8 Phone-to-PC FastAPI and WebSocket companion server."""
+"""Tests for Phase 8 approved-device FastAPI and WebSocket companion server."""
 from __future__ import annotations
 
+import base64
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
-from mobile.server import MobileBridge, build_pairing_url, create_mobile_app
+from mobile.pairing import DevicePairingManager, build_qr_pairing_url
+from mobile.server import MobileBridge, create_mobile_app
 
 
-def test_mobile_companion_auth_commands_and_websocket() -> None:
-    url = build_pairing_url(8765, "secret-tok-123", host="192.168.1.10")
-    assert url == "http://192.168.1.10:8765/?token=secret-tok-123"
+def _pair_and_session(client: TestClient, pm: DevicePairingManager) -> tuple[str, str]:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_b64 = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    ).decode("ascii")
+    code = pm.create_pairing_code()
+    dev_id = client.post("/pair/request", json={"code": code, "device_name": "Phone", "public_key_b64": pub_b64}).json()["device_id"]
+    pm.approve_device(dev_id)
+    nonce = client.post("/auth/challenge", json={"device_id": dev_id}).json()["nonce"]
+    sig = base64.b64encode(priv.sign(f"{nonce}:{dev_id}".encode("utf-8"), ec.ECDSA(hashes.SHA256()))).decode("ascii")
+    sess = client.post("/auth/session", json={"device_id": dev_id, "nonce": nonce, "signature_b64": sig}).json()["session_token"]
+    return dev_id, sess
+
+
+def test_mobile_companion_auth_commands_and_websocket(tmp_path) -> None:
+    url = build_qr_pairing_url("https://anka-pc.tailnet.ts.net", "123456-abcd")
+    assert url == "https://anka-pc.tailnet.ts.net/?code=123456-abcd"
+
     commands: list[str] = []
     controls: list[str] = []
     bridge = MobileBridge(
@@ -17,28 +37,25 @@ def test_mobile_companion_auth_commands_and_websocket() -> None:
         get_status=lambda: {"state": "idle"},
         on_mobile_chat=lambda msg: f"Mobile reply to: {msg}",
     )
-    app = create_mobile_app(bridge, token_provider=lambda: "secret-tok-123")
+    pm = DevicePairingManager(db_path=tmp_path / "pair.db")
+    app = create_mobile_app(bridge, pairing_manager=pm)
     client = TestClient(app)
 
-    # Companion page & health
-    assert client.get("/").status_code == 200
-    h = client.get("/health")
-    assert h.status_code == 200 and h.json()["status"] == "running"
-
-    # Unauthenticated / invalid token rejected
+    # Browser companion page removed; /system_status requires auth
+    assert client.get("/").status_code == 404
+    assert client.get("/system_status").status_code == 401
     assert client.post("/command", json={"command": "hi"}).status_code == 401
-    assert client.post("/command", headers={"Authorization": "Bearer wrong"}, json={"command": "hi"}).status_code == 403
 
-    # Authenticated command & control
-    headers = {"Authorization": "Bearer secret-tok-123"}
-    r_cmd = client.post("/command", headers=headers, json={"command": "open notepad"})
-    assert r_cmd.status_code == 200 and commands == ["open notepad"]
+    dev_id, sess = _pair_and_session(client, pm)
+    headers = {"Authorization": f"Bearer {sess}", "X-Device-Id": dev_id}
 
-    r_ctrl = client.post("/control", headers=headers, json={"action": "pause"})
-    assert r_ctrl.status_code == 200 and controls == ["pause"]
+    assert client.get("/system_status", headers=headers).status_code == 200
+    assert client.post("/command", headers=headers, json={"command": "list tasks"}).status_code == 200
+    assert "list tasks" in commands
+    assert client.post("/control", headers=headers, json={"action": "pause"}).status_code == 200
+    assert "pause" in controls
 
-    # WebSocket authenticated command & mobile_chat
-    with client.websocket_connect("/ws?token=secret-tok-123") as ws:
+    with client.websocket_connect(f"/ws?token={sess}&device_id={dev_id}") as ws:
         ws.send_json({"type": "command", "command": "hello from phone"})
         ws.send_json({"type": "mobile_chat", "command": "hi anka"})
         reply = ws.receive_text()

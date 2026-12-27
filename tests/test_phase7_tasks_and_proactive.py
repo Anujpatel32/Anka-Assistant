@@ -34,7 +34,7 @@ def test_task_engine_retry_and_history(tmp_path: Path) -> None:
             PlanStep(id=2, description="Finish", tool_name="done"),
         ],
     )
-    report = engine.execute_plan(plan, max_retries=1)
+    report = engine.execute_plan(plan, max_retries=1, origin="local")
     assert report.status == "completed"
     assert report.completed_steps == 2
     assert len(engine.get_history()) == 1

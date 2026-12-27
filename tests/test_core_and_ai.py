@@ -78,7 +78,7 @@ def test_response_generator_streaming_and_cancel() -> None:
 
 def test_permission_manager_risk_levels() -> None:
     pm = PermissionManager(confirm_callback=lambda req: False)
-    assert pm.authorize(ActionRequest("open_app", "Open Notepad", RiskLevel.LOW)) is True
+    assert pm.authorize(ActionRequest("open_app", "Open Notepad", RiskLevel.LOW, origin="local")) is True
     assert pm.authorize(ActionRequest("send_email", "Send email", RiskLevel.HIGH)) is False
 
     pm2 = PermissionManager(confirm_callback=lambda req: True)
@@ -91,9 +91,9 @@ def test_tool_registry_enforces_permissions() -> None:
     reg.register(ToolDefinition("echo", "Echo text", RiskLevel.LOW, lambda text: text))
     reg.register(ToolDefinition("wipe", "Delete file", RiskLevel.HIGH, lambda: "deleted"))
 
-    assert reg.execute("echo", text="ok") == "ok"
+    assert reg.execute("echo", origin="local", text="ok") == "ok"
     try:
-        reg.execute("wipe")
+        reg.execute("wipe", origin="local")
         assert False, "Expected PermissionError"
     except PermissionError:
         pass

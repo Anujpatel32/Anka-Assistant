@@ -17,7 +17,7 @@ class ToolDefinition:
     # Optional: raise or lower the risk based on the arguments of one call.
     risk_for: Callable[[dict[str, Any]], RiskLevel] | None = None
     risk_evaluator: Callable[[dict[str, Any]], RiskLevel] | None = None
-    allow_remote: bool = True
+    allow_remote: bool = False
 
 
 class ToolRegistry:

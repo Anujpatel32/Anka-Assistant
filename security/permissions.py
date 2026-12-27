@@ -25,7 +25,7 @@ class ActionRequest:
     risk: RiskLevel
     target: str = ""
     origin: str = "remote"
-    allow_remote: bool = True
+    allow_remote: bool = False
 
 
 class PermissionManager:

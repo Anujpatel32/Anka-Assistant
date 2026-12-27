@@ -42,7 +42,8 @@ from integrations.gmail import (
     is_gmail_configured,
 )
 from memory.learner import MemoryManager
-from mobile.server import build_pairing_url, get_local_lan_ip
+from mobile.pairing import DevicePairingManager, build_qr_pairing_url
+from mobile.server import MobileServerManager
 from security.audit import ActionHistoryStore
 from security.credentials import CredentialStore
 from voice.pipeline import VoicePipeline
@@ -81,6 +82,8 @@ class SettingsDialog(QDialog):
         voice_pipeline: VoicePipeline | None = None,
         memory_manager: MemoryManager | None = None,
         audit_store: ActionHistoryStore | None = None,
+        pairing_manager: DevicePairingManager | None = None,
+        mobile_server: MobileServerManager | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -88,6 +91,8 @@ class SettingsDialog(QDialog):
         self._voice_pipeline = voice_pipeline
         self._memory_mgr = memory_manager
         self._audit_store = audit_store
+        self._pairing_mgr = pairing_manager
+        self._mobile_server = mobile_server
         self.setWindowTitle("ANKA Settings")
         self.setMinimumSize(540, 480)
         self._build_ui()
@@ -137,6 +142,7 @@ class SettingsDialog(QDialog):
         self._tabs.addTab(self._build_startup_tab(), "Startup & UI")
         self._tabs.addTab(self._build_memory_tab(), "Memory & Privacy")
         self._tabs.addTab(self._build_integrations_tab(), "Integrations")
+        self._tabs.addTab(self._build_phone_connection_tab(), "Phone connection")
         self._tabs.addTab(self._build_health_tab(), "Health")
         self._tabs.addTab(self._build_history_tab(), "History")
         self._tabs.addTab(self._build_resources_tab(), "Resources")
@@ -364,40 +370,14 @@ class SettingsDialog(QDialog):
         gmail_btns.addWidget(self._btn_disconnect_gmail)
         gmail_btns.addStretch()
 
-        # Phone-to-PC Companion controls (Phase 8)
-        self._mobile_enabled = QCheckBox("Enable Phone-to-PC Local Companion Server")
-        self._mobile_enabled.toggled.connect(self._on_mobile_toggled)
-        self._mobile_lan = QCheckBox("Allow local Wi-Fi (LAN) connections (required for phone)")
+        # Mobile server settings (Tailscale HTTPS only; pairing is on Phone connection tab)
+        self._mobile_enabled = QCheckBox("Enable Phone Companion Server")
+        self._mobile_lan = QCheckBox("Bind to 0.0.0.0 (for Tailscale Serve)")
         self._mobile_port = QSpinBox()
         self._mobile_port.setRange(1024, 65535)
-        self._mobile_port.valueChanged.connect(lambda _v: self._refresh_mobile_qr())
         self._mobile_remote_url = QLineEdit()
-        self._mobile_remote_url.setPlaceholderText("Optional Tailscale / Tunnel URL (for outside Wi-Fi)")
-        self._mobile_remote_url.textChanged.connect(lambda _t: self._refresh_mobile_qr())
-        self._mobile_token = QLineEdit()
-        self._mobile_token.setReadOnly(True)
-        btn_copy_link = QPushButton("Copy Link")
-        btn_copy_link.clicked.connect(self._copy_mobile_link)
-        btn_regen_tok = QPushButton("Regenerate Token")
-        btn_regen_tok.clicked.connect(self._regen_mobile_token)
-        tok_row = QHBoxLayout()
-        tok_row.addWidget(self._mobile_token, stretch=1)
-        tok_row.addWidget(btn_copy_link)
-        tok_row.addWidget(btn_regen_tok)
+        self._mobile_remote_url.setPlaceholderText("Tailscale HTTPS URL (e.g. https://pc.tailnet.ts.net)")
 
-        self._lbl_mobile_url = QLineEdit()
-        self._lbl_mobile_url.setReadOnly(True)
-        self._lbl_qr = QLabel()
-        self._lbl_qr.setFixedSize(160, 160)
-        self._lbl_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl_qr.setStyleSheet("background: #ffffff; border-radius: 8px;")
-
-        info = QLabel(
-            "<b>Scan QR or open link on your phone (same Wi-Fi):</b><br>"
-            "Enable the server, click <b>Save Settings</b>, then scan the QR code.<br>"
-            "If Windows Firewall prompts, allow Python on Private networks."
-        )
-        info.setWordWrap(True)
         layout.addWidget(self._lbl_gmail_status)
         layout.addLayout(gmail_btns)
         layout.addWidget(self._mobile_enabled)
@@ -405,15 +385,49 @@ class SettingsDialog(QDialog):
         port_row = QHBoxLayout()
         port_row.addWidget(QLabel("Port:"))
         port_row.addWidget(self._mobile_port)
-        port_row.addWidget(self._lbl_mobile_url, stretch=1)
+        port_row.addWidget(self._mobile_remote_url, stretch=1)
         layout.addLayout(port_row)
-        layout.addWidget(self._mobile_remote_url)
-        layout.addLayout(tok_row)
+        layout.addStretch()
+        return w
+
+    def _build_phone_connection_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        self._btn_pair_phone = QPushButton("Pair phone")
+        self._btn_pair_phone.clicked.connect(self._start_phone_pairing)
+        self._lbl_pair_code = QLabel("Click 'Pair phone' to generate a 2-minute one-time code.")
+        self._lbl_pair_code.setWordWrap(True)
+
+        self._lbl_qr = QLabel()
+        self._lbl_qr.setFixedSize(160, 160)
+        self._lbl_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_qr.setStyleSheet("background: #ffffff; border-radius: 8px;")
+
         qr_row = QHBoxLayout()
         qr_row.addWidget(self._lbl_qr)
-        qr_row.addWidget(info, stretch=1)
+        qr_row.addWidget(self._lbl_pair_code, stretch=1)
+
+        self._lbl_phone_status = QLabel("No phone paired.")
+        self._lbl_phone_status.setWordWrap(True)
+
+        action_row = QHBoxLayout()
+        self._btn_approve_phone = QPushButton("Approve")
+        self._btn_approve_phone.clicked.connect(self._approve_pending_phone)
+        self._btn_remove_phone = QPushButton("Remove")
+        self._btn_remove_phone.clicked.connect(self._remove_paired_phone)
+        btn_refresh_phone = QPushButton("Refresh")
+        btn_refresh_phone.clicked.connect(self._refresh_phone_connection)
+        action_row.addWidget(self._btn_approve_phone)
+        action_row.addWidget(self._btn_remove_phone)
+        action_row.addWidget(btn_refresh_phone)
+
+        layout.addWidget(self._btn_pair_phone)
         layout.addLayout(qr_row)
+        layout.addWidget(self._lbl_phone_status)
+        layout.addLayout(action_row)
         layout.addStretch()
+        self._refresh_phone_connection()
         return w
 
     def _refresh_gmail_status_label(self) -> None:
@@ -449,24 +463,25 @@ class SettingsDialog(QDialog):
         self._refresh_gmail_status_label()
         QMessageBox.information(self, "Gmail", msg)
 
-    def _on_mobile_toggled(self, checked: bool) -> None:
-        if checked and not self._mobile_lan.isChecked():
-            self._mobile_lan.setChecked(True)
-
-    def _refresh_mobile_qr(self) -> None:
-        if not hasattr(self, "_lbl_qr"):
+    def _start_phone_pairing(self) -> None:
+        if self._pairing_mgr is None:
             return
-        url = build_pairing_url(
-            self._mobile_port.value(),
-            self._mobile_token.text().strip(),
-            remote_url=self._mobile_remote_url.text().strip(),
+        ts_url = self._mobile_remote_url.text().strip()
+        try:
+            code = self._pairing_mgr.create_pairing_code()
+            qr_url = build_qr_pairing_url(ts_url, code)
+        except Exception as exc:
+            QMessageBox.warning(self, "Phone connection", str(exc))
+            return
+
+        self._lbl_pair_code.setText(
+            f"One-time code (expires in 2 min): {code}\nAddress: {ts_url}\nScan QR with the ANKA Android app."
         )
-        self._lbl_mobile_url.setText(url)
         try:
             import qrcode
 
             qr = qrcode.QRCode(border=4, box_size=1)
-            qr.add_data(url)
+            qr.add_data(qr_url)
             qr.make(fit=True)
             matrix = qr.get_matrix()
             n = len(matrix)
@@ -485,14 +500,54 @@ class SettingsDialog(QDialog):
             self._lbl_qr.setPixmap(QPixmap.fromImage(img))
         except Exception:
             self._lbl_qr.setText("QR unavailable")
+        self._refresh_phone_connection()
 
-    def _copy_mobile_link(self) -> None:
-        QGuiApplication.clipboard().setText(self._lbl_mobile_url.text())
-        QMessageBox.information(self, "Phone Companion", "Pairing link copied to clipboard.")
+    def _approve_pending_phone(self) -> None:
+        if self._pairing_mgr is None:
+            return
+        try:
+            self._pairing_mgr.approve_device()
+            self._lbl_qr.clear()
+            self._lbl_pair_code.setText("Phone approved.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Phone connection", str(exc))
+        self._refresh_phone_connection()
 
-    def _regen_mobile_token(self) -> None:
-        self._mobile_token.setText(CredentialStore.regenerate_mobile_token())
-        self._refresh_mobile_qr()
+    def _remove_paired_phone(self) -> None:
+        if self._mobile_server is not None:
+            self._mobile_server.remove_device()
+        elif self._pairing_mgr is not None:
+            self._pairing_mgr.remove_device()
+        self._lbl_qr.clear()
+        self._lbl_pair_code.setText("Click 'Pair phone' to generate a 2-minute one-time code.")
+        self._refresh_phone_connection()
+
+    def _refresh_phone_connection(self) -> None:
+        if not hasattr(self, "_lbl_phone_status"):
+            return
+        dev = self._pairing_mgr.get_device() if self._pairing_mgr is not None else None
+        if dev is None:
+            self._lbl_phone_status.setText("Paired device: None")
+            self._btn_approve_phone.setEnabled(False)
+            self._btn_remove_phone.setEnabled(False)
+            self._btn_pair_phone.setEnabled(self._pairing_mgr is not None)
+            return
+        if not dev.approved:
+            self._lbl_phone_status.setText(
+                f"Pending approval:\nDevice: {dev.device_name}\n6-digit key code: {dev.verification_code}\n"
+                "Verify the 6-digit number matches your phone before clicking Approve."
+            )
+            self._btn_approve_phone.setEnabled(True)
+            self._btn_remove_phone.setEnabled(True)
+            self._btn_pair_phone.setEnabled(True)
+            return
+        last_seen = dev.last_seen_at or "Never"
+        self._lbl_phone_status.setText(
+            f"Paired device: {dev.device_name}\n6-digit key code: {dev.verification_code}\nLast seen: {last_seen}"
+        )
+        self._btn_approve_phone.setEnabled(False)
+        self._btn_remove_phone.setEnabled(True)
+        self._btn_pair_phone.setEnabled(False)
 
     def _build_health_tab(self) -> QWidget:
         w = QWidget()
@@ -653,8 +708,7 @@ class SettingsDialog(QDialog):
         self._mobile_lan.setChecked(cfg.mobile.bind_lan)
         self._mobile_port.setValue(cfg.mobile.port)
         self._mobile_remote_url.setText(cfg.mobile.remote_url)
-        self._mobile_token.setText(CredentialStore.get_or_create_mobile_token())
-        self._refresh_mobile_qr()
+        self._refresh_phone_connection()
 
     def _test_ai_connection(self) -> None:
         key = self._ai_key.text().strip()
