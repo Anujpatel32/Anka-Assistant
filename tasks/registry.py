@@ -4,6 +4,7 @@ from __future__ import annotations
 from ai.tools import ToolDefinition, ToolRegistry
 from security.permissions import RiskLevel
 from tasks.engine import TaskEngine
+from tasks.morning_brief import build_morning_brief
 from tasks.productivity import ProductivityStore, organize_folder, read_document
 
 
@@ -53,6 +54,9 @@ def register_phase7_tools(
             for h in hist
         )
 
+    def _morning_brief(location: str = "", **kwargs) -> str:
+        return build_morning_brief(productivity, location=str(location or ""))
+
     registry.register(ToolDefinition("add_task", "Add a task to your personal to-do list (title, priority)", RiskLevel.LOW, _add_todo))
     registry.register(ToolDefinition("list_tasks", "List pending tasks on your to-do list", RiskLevel.LOW, _list_todos))
     registry.register(ToolDefinition("complete_task", "Mark a task as completed by ID (todo_id)", RiskLevel.LOW, _complete_todo))
@@ -61,3 +65,12 @@ def register_phase7_tools(
     registry.register(ToolDefinition("organize_folder", "Categorize and move loose files in a folder (e.g. downloads) — asks confirmation", RiskLevel.MEDIUM, organize_folder))
     registry.register(ToolDefinition("read_document", "Read text from a local document or PDF file (path)", RiskLevel.LOW, read_document))
     registry.register(ToolDefinition("task_history", "View recent autonomous task execution history", RiskLevel.LOW, _task_history))
+    registry.register(
+        ToolDefinition(
+            "morning_brief",
+            "Get a morning brief with reminders, to-dos, important emails, and weather (optional location)",
+            RiskLevel.LOW,
+            _morning_brief,
+            allow_remote=False,
+        )
+    )
