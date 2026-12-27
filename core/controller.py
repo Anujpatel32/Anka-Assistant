@@ -88,7 +88,7 @@ class AnkaController(QObject):
     _task_step_updated = Signal(int, str)
     _task_plan_finished = Signal(str)
 
-    def __init__(self, config_manager: ConfigManager) -> None:
+    def __init__(self, config_manager: ConfigManager, start_minimized: bool = False) -> None:
         super().__init__()
         self._cm = config_manager
         cfg = self._cm.config
@@ -177,7 +177,7 @@ class AnkaController(QObject):
         self._position_orb()
         self._connect_signals()
 
-        if not cfg.ui.start_minimized:
+        if not (cfg.ui.start_minimized or start_minimized):
             self.orb.show()
         self.tray.show()
 
