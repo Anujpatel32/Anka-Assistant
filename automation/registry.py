@@ -31,7 +31,8 @@ def register_phase3_tools(registry: ToolRegistry) -> None:
         ToolDefinition("create_folder", "Create a new folder", RiskLevel.MEDIUM, file_manager.create_folder),
         ToolDefinition("move_path", "Move or rename a file or folder", RiskLevel.MEDIUM, file_manager.move_path),
         ToolDefinition("delete_path", "Permanently delete a file or folder", RiskLevel.HIGH, file_manager.delete_path),
-        ToolDefinition("search_files", "Search for files on the PC by name", RiskLevel.LOW, file_manager.search_files),
+        ToolDefinition("search_files", "Search for files on the PC by name, file_type (e.g. pdf), and date_filter (today, yesterday, last_7_days, YYYY-MM-DD)", RiskLevel.LOW, file_manager.search_files),
+        ToolDefinition("find_files", "Find files from a natural description like 'the PDF I downloaded yesterday'", RiskLevel.LOW, file_manager.find_files_natural, allow_remote=False),
         ToolDefinition("open_url", "Open a website URL in a new browser tab (only when asked to open a site or in a new tab)", RiskLevel.LOW, browser.open_url),
         ToolDefinition("youtube_action", "Navigate to YouTube home/subscriptions/history/search in a new tab (only when NOT clicking a video already on screen)", RiskLevel.LOW, browser.youtube_action),
         ToolDefinition(
