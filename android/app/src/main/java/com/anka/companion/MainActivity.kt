@@ -18,9 +18,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -159,15 +161,56 @@ fun ChatScreen(
     val messages = remember { mutableStateListOf<ChatLine>() }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var pcMode by remember { mutableStateOf(false) }
+    var statusLabel by remember { mutableStateOf("Status: Checking...") }
+    var allowedControls by remember { mutableStateOf(listOf("pause", "resume", "stop")) }
     val scope = rememberCoroutineScope()
+
+    suspend fun refreshStatus() {
+        api.fetchSystemStatus(config)
+            .onSuccess { st ->
+                statusLabel = "PC: ${st.status} (${st.state})"
+                if (st.allowlistedControls.isNotEmpty()) allowedControls = st.allowlistedControls
+            }
+            .onFailure { statusLabel = "PC: Offline / Unauthorized" }
+    }
+
+    LaunchedEffect(config.baseUrl, config.token) {
+        refreshStatus()
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("ANKA Chat (${config.baseUrl})", style = MaterialTheme.typography.titleMedium)
-            OutlinedButton(onClick = onUnpair) { Text("Unpair") }
+            Text(statusLabel, style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = { scope.launch { refreshStatus() } }) { Text("Refresh") }
+                OutlinedButton(onClick = onUnpair) { Text("Unpair") }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            allowedControls.forEach { act ->
+                OutlinedButton(
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        scope.launch {
+                            api.sendControl(config, act)
+                                .onSuccess { messages.add(ChatLine("Control", it)); refreshStatus() }
+                                .onFailure { messages.add(ChatLine("Error", it.message ?: "Control failed")) }
+                        }
+                    },
+                ) {
+                    Text(act.replaceFirstChar { it.uppercase() })
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(if (pcMode) "Mode: PC Command (Low-risk only)" else "Mode: Mobile Chat")
+            Switch(checked = pcMode, onCheckedChange = { pcMode = it })
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -190,7 +233,7 @@ fun ChatScreen(
                     messages.add(ChatLine("You", text))
                     busy = true
                     scope.launch {
-                        val res = api.sendChat(config, text)
+                        val res = if (pcMode) api.sendCommand(config, text) else api.sendChat(config, text)
                         res.onSuccess { messages.add(ChatLine("ANKA", it)) }
                             .onFailure { messages.add(ChatLine("Error", it.message ?: "Request failed")) }
                         busy = false

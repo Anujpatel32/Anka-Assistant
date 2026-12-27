@@ -18,6 +18,9 @@ from mobile.tokens import PhoneTokenStore
 logger = logging.getLogger("anka.mobile.server")
 
 
+ALLOWLISTED_CONTROLS = ("pause", "resume", "stop")
+
+
 def get_local_lan_ip() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -187,7 +190,12 @@ def create_mobile_app(
     @app.get("/system_status", dependencies=[Depends(_verify_token)])
     def system_status() -> dict[str, Any]:
         st = bridge.get_status()
-        return {"status": "running", "app": "ANKA", "state": st.get("state", "idle")}
+        return {
+            "status": "running",
+            "app": "ANKA",
+            "state": st.get("state", "idle"),
+            "allowlisted_controls": list(ALLOWLISTED_CONTROLS),
+        }
 
     @app.post("/command", dependencies=[Depends(_verify_token)])
     def post_command(payload: CommandPayload) -> dict[str, str]:
@@ -208,8 +216,8 @@ def create_mobile_app(
     @app.post("/control", dependencies=[Depends(_verify_token)])
     def post_control(payload: ControlPayload) -> dict[str, str]:
         act = payload.action.strip().lower()
-        if act not in ("pause", "resume", "stop"):
-            raise HTTPException(status_code=400, detail="Invalid control action")
+        if act not in ALLOWLISTED_CONTROLS:
+            raise HTTPException(status_code=400, detail="Control action not in server allowlist")
         bridge.on_control(act)
         return {"status": "ok", "action": act}
 
@@ -239,7 +247,11 @@ def create_mobile_app(
                         reply = await asyncio.to_thread(bridge.on_mobile_chat, str(data["command"]))
                         await ws.send_text(f"ANKA: {reply}")
                 elif mtype == "control" and data.get("action"):
-                    bridge.on_control(str(data["action"]))
+                    act = str(data["action"]).strip().lower()
+                    if act in ALLOWLISTED_CONTROLS:
+                        bridge.on_control(act)
+                    else:
+                        await ws.send_text("ANKA: Control action not in server allowlist.")
         except WebSocketDisconnect:
             clients.discard(ws)
             ws_phone_ids.pop(ws, None)

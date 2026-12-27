@@ -9,23 +9,108 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
+data class SystemStatus(
+    val app: String,
+    val status: String,
+    val state: String,
+    val allowlistedControls: List<String>,
+)
+
 class AnkaApiClient {
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    suspend fun sendChat(config: PairingConfig, message: String): Result<String> = withContext(Dispatchers.IO) {
+    private fun ensureTailscaleHttps(config: PairingConfig) {
         if (!PairingValidator.isTailscaleHttpsUrl(config.baseUrl)) {
-            return@withContext Result.failure(IllegalArgumentException("HTTPS over Tailscale is required."))
+            throw IllegalArgumentException("HTTPS over Tailscale is required.")
         }
-        val bodyJson = JSONObject().put("command", message).toString()
-        val req = Request.Builder()
-            .url("${config.baseUrl.trimEnd('/')}/chat")
-            .header("Authorization", "Bearer ${config.token}")
-            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+    }
+
+    suspend fun fetchSystemStatus(config: PairingConfig): Result<SystemStatus> = withContext(Dispatchers.IO) {
         try {
+            ensureTailscaleHttps(config)
+            val req = Request.Builder()
+                .url("${config.baseUrl.trimEnd('/')}/system_status")
+                .header("Authorization", "Bearer ${config.token}")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: unauthorized or unreachable."))
+                }
+                val obj = JSONObject(raw)
+                val arr = obj.optJSONArray("allowlisted_controls")
+                val ctrls = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) add(arr.optString(i))
+                    }
+                }
+                Result.success(
+                    SystemStatus(
+                        app = obj.optString("app", "ANKA"),
+                        status = obj.optString("status", "unknown"),
+                        state = obj.optString("state", "idle"),
+                        allowlistedControls = ctrls,
+                    ),
+                )
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendControl(config: PairingConfig, action: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            ensureTailscaleHttps(config)
+            val bodyJson = JSONObject().put("action", action.trim().lowercase()).toString()
+            val req = Request.Builder()
+                .url("${config.baseUrl.trimEnd('/')}/control")
+                .header("Authorization", "Bearer ${config.token}")
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: control rejected by server."))
+                }
+                Result.success("Control '$action' sent.")
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendCommand(config: PairingConfig, command: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            ensureTailscaleHttps(config)
+            val bodyJson = JSONObject().put("command", command).toString()
+            val req = Request.Builder()
+                .url("${config.baseUrl.trimEnd('/')}/command")
+                .header("Authorization", "Bearer ${config.token}")
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: command rejected by server."))
+                }
+                Result.success("Sent to PC (only LOW-risk allowlisted actions run remotely).")
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendChat(config: PairingConfig, message: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            ensureTailscaleHttps(config)
+            val bodyJson = JSONObject().put("command", message).toString()
+            val req = Request.Builder()
+                .url("${config.baseUrl.trimEnd('/')}/chat")
+                .header("Authorization", "Bearer ${config.token}")
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
             http.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
