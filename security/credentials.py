@@ -54,6 +54,14 @@ class CredentialStore:
         return cls.set_secret("nvidia_api_key", api_key)
 
     @classmethod
+    def get_groq_api_key(cls) -> str | None:
+        return cls.get_secret("groq_api_key", env_fallback="GROQ_API_KEY")
+
+    @classmethod
+    def set_groq_api_key(cls, api_key: str) -> bool:
+        return cls.set_secret("groq_api_key", api_key)
+
+    @classmethod
     def get_or_create_mobile_token(cls) -> str:
         tok = cls.get_secret("mobile_pairing_token")
         if tok:

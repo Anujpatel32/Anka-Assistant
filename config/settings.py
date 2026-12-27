@@ -25,6 +25,10 @@ class AIConfig:
     max_tokens: int = 4096
     stream: bool = True
     response_length: str = "medium"  # short | medium | detailed
+    backup_enabled: bool = False
+    backup_provider: str = "groq"
+    backup_base_url: str = "https://api.groq.com/openai/v1"
+    backup_model: str = "llama-3.3-70b-versatile"
 
 
 @dataclass
