@@ -16,6 +16,12 @@ data class SystemStatus(
     val allowlistedControls: List<String>,
 )
 
+data class MissedAlert(
+    val id: Int,
+    val timestamp: String,
+    val message: String,
+)
+
 class AnkaApiClient {
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -96,6 +102,42 @@ class AnkaApiClient {
                     return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: command rejected by server."))
                 }
                 Result.success("Sent to PC (only LOW-risk allowlisted actions run remotely).")
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchMissedAlerts(config: PairingConfig, sinceId: Int): Result<Pair<List<MissedAlert>, Int>> = withContext(Dispatchers.IO) {
+        try {
+            ensureTailscaleHttps(config)
+            val req = Request.Builder()
+                .url("${config.baseUrl.trimEnd('/')}/alerts?since_id=$sinceId")
+                .header("Authorization", "Bearer ${config.token}")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(RuntimeException("HTTP ${resp.code}: failed to fetch missed alerts."))
+                }
+                val obj = JSONObject(raw)
+                val arr = obj.optJSONArray("alerts")
+                val alerts = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.getJSONObject(i)
+                            add(
+                                MissedAlert(
+                                    id = item.optInt("id", 0),
+                                    timestamp = item.optString("timestamp", ""),
+                                    message = item.optString("message", ""),
+                                ),
+                            )
+                        }
+                    }
+                }
+                Result.success(alerts to obj.optInt("latest_id", sinceId))
             }
         } catch (e: Exception) {
             Result.failure(e)

@@ -1,6 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Required solely to communicate with ANKA on your PC over Tailscale HTTPS/WSS. -->
+    <!-- Required to communicate with ANKA on your PC over Tailscale HTTPS/WSS. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Required on Android 13+ to display optional PC alert notifications. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Required only when the user enables the optional background alert service (off by default). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <application
         android:allowBackup="false"
@@ -16,5 +21,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".AnkaNotificationService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

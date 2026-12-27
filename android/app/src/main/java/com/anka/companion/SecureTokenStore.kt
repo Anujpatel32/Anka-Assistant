@@ -35,6 +35,18 @@ class SecureTokenStore(context: Context) {
         return PairingConfig(baseUrl = url, token = tok, phoneId = pid)
     }
 
+    fun isAlertsEnabled(): Boolean = prefs.getBoolean("alerts_enabled", false)
+
+    fun setAlertsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("alerts_enabled", enabled).apply()
+    }
+
+    fun getLastAlertId(): Int = prefs.getInt("last_alert_id", 0)
+
+    fun setLastAlertId(id: Int) {
+        prefs.edit().putInt("last_alert_id", id).apply()
+    }
+
     fun clear() {
         prefs.edit().clear().apply()
     }
