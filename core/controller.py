@@ -32,6 +32,7 @@ from integrations.whatsapp import cancel_whatsapp_draft, confirm_send_whatsapp, 
 from memory.learner import MemoryManager
 from memory.tools import register_memory_tools
 from mobile.server import MobileBridge, MobileServerManager
+from mobile.tokens import PhoneTokenStore
 from core.events import OrbState
 from interface.chat_panel import ChatPanel
 from interface.orb_widget import RedOrbWidget
@@ -139,6 +140,7 @@ class AnkaController(QObject):
             on_notify=self._proactive_alert.emit,
         )
         self._context_mgr = ContextManager(self._cm)
+        self._phone_tokens = PhoneTokenStore()
         self._mobile_server = MobileServerManager(
             bridge=MobileBridge(
                 on_command=self._mobile_command.emit,
@@ -147,6 +149,7 @@ class AnkaController(QObject):
                 on_mobile_chat=lambda msg: self._generator.generate_stream(user_text=msg),
             ),
             token_provider=CredentialStore.get_or_create_mobile_token,
+            phone_token_store=self._phone_tokens,
         )
         if cfg.mobile.enabled:
             host = "0.0.0.0" if cfg.mobile.bind_lan else "127.0.0.1"

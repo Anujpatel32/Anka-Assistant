@@ -13,6 +13,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
+from mobile.tokens import PhoneTokenStore
+
 logger = logging.getLogger("anka.mobile.server")
 
 
@@ -139,19 +141,39 @@ if (urlTok || saved) connectWs();
 """
 
 
-def create_mobile_app(bridge: MobileBridge, token_provider: Callable[[], str]) -> FastAPI:
+def create_mobile_app(
+    bridge: MobileBridge,
+    token_provider: Callable[[], str],
+    phone_token_store: PhoneTokenStore | None = None,
+) -> FastAPI:
     app = FastAPI(title="ANKA Local Mobile Companion", docs_url=None, redoc_url=None)
     clients: set[WebSocket] = set()
+    ws_phone_ids: dict[WebSocket, str] = {}
     app.state.ws_clients = clients
+    app.state.ws_phone_ids = ws_phone_ids
     app.state.loop = None
 
-    def _verify_token(authorization: str | None = Header(default=None)) -> None:
+    def _authenticate(provided: str) -> str | None:
+        tok = (provided or "").strip()
+        if not tok:
+            return None
+        if phone_token_store is not None:
+            phone = phone_token_store.verify_token(tok)
+            if phone is not None:
+                return phone.phone_id
         expected = token_provider()
+        if expected and hmac.compare_digest(tok, expected):
+            return "legacy"
+        return None
+
+    def _verify_token(authorization: str | None = Header(default=None)) -> str:
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing bearer token")
         provided = authorization[7:].strip()
-        if not hmac.compare_digest(provided, expected):
-            raise HTTPException(status_code=403, detail="Invalid pairing token")
+        phone_id = _authenticate(provided)
+        if phone_id is None:
+            raise HTTPException(status_code=403, detail="Invalid or revoked pairing token")
+        return phone_id
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -159,6 +181,11 @@ def create_mobile_app(bridge: MobileBridge, token_provider: Callable[[], str]) -
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        st = bridge.get_status()
+        return {"status": "running", "app": "ANKA", "state": st.get("state", "idle")}
+
+    @app.get("/system_status", dependencies=[Depends(_verify_token)])
+    def system_status() -> dict[str, Any]:
         st = bridge.get_status()
         return {"status": "running", "app": "ANKA", "state": st.get("state", "idle")}
 
@@ -189,13 +216,20 @@ def create_mobile_app(bridge: MobileBridge, token_provider: Callable[[], str]) -
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, token: str = Query(default="")) -> None:
         app.state.loop = asyncio.get_running_loop()
-        if not token or not hmac.compare_digest(token, token_provider()):
+        phone_id = _authenticate(token)
+        if phone_id is None:
             await ws.close(code=1008)
             return
         await ws.accept()
         clients.add(ws)
+        ws_phone_ids[ws] = phone_id
         try:
             while True:
+                if phone_id != "legacy" and phone_token_store is not None:
+                    # Re-check revocation on each incoming message
+                    if phone_token_store.verify_token(token) is None:
+                        await ws.close(code=1008)
+                        break
                 data = await ws.receive_json()
                 mtype = data.get("type")
                 if mtype == "command" and data.get("command"):
@@ -208,8 +242,22 @@ def create_mobile_app(bridge: MobileBridge, token_provider: Callable[[], str]) -
                     bridge.on_control(str(data["action"]))
         except WebSocketDisconnect:
             clients.discard(ws)
+            ws_phone_ids.pop(ws, None)
         except Exception:
             clients.discard(ws)
+            ws_phone_ids.pop(ws, None)
+
+    async def _disconnect_phone(target_phone_id: str) -> None:
+        for ws in list(clients):
+            if ws_phone_ids.get(ws) == target_phone_id:
+                try:
+                    await ws.close(code=1008)
+                except Exception:
+                    pass
+                clients.discard(ws)
+                ws_phone_ids.pop(ws, None)
+
+    app.state.disconnect_phone = _disconnect_phone
 
     async def _broadcast(text: str) -> None:
         dead = []
@@ -228,10 +276,16 @@ def create_mobile_app(bridge: MobileBridge, token_provider: Callable[[], str]) -
 class MobileServerManager:
     """Runs the FastAPI companion server in a background thread."""
 
-    def __init__(self, bridge: MobileBridge, token_provider: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        bridge: MobileBridge,
+        token_provider: Callable[[], str],
+        phone_token_store: PhoneTokenStore | None = None,
+    ) -> None:
         self._bridge = bridge
         self._token_provider = token_provider
-        self._app = create_mobile_app(bridge, token_provider)
+        self._phone_tokens = phone_token_store
+        self._app = create_mobile_app(bridge, token_provider, phone_token_store=phone_token_store)
         self._server = None
         self._thread: threading.Thread | None = None
 
@@ -255,3 +309,10 @@ class MobileServerManager:
         loop = getattr(self._app.state, "loop", None)
         if loop is not None and not loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._app.state.broadcast(text), loop)
+
+    def revoke_phone(self, phone_id: str) -> bool:
+        ok = self._phone_tokens.revoke_phone(phone_id) if self._phone_tokens else False
+        loop = getattr(self._app.state, "loop", None)
+        if loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._app.state.disconnect_phone(phone_id), loop)
+        return ok
