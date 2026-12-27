@@ -333,7 +333,32 @@ class SettingsDialog(QDialog):
         form.addRow("Search Memory:", self._mem_search)
         form.addRow("Stored Facts:", self._mem_list)
         form.addRow("", mem_btns)
+
+        self._doc_folders_list = QListWidget()
+        self._doc_folders_list.setMaximumHeight(80)
+        doc_btns = QHBoxLayout()
+        btn_add_doc_folder = QPushButton("Add Folder")
+        btn_add_doc_folder.clicked.connect(self._add_document_folder)
+        btn_rem_doc_folder = QPushButton("Remove Folder")
+        btn_rem_doc_folder.clicked.connect(self._remove_document_folder)
+        doc_btns.addWidget(btn_add_doc_folder)
+        doc_btns.addWidget(btn_rem_doc_folder)
+        form.addRow("Document Folders:", self._doc_folders_list)
+        form.addRow("", doc_btns)
         return w
+
+    def _add_document_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose Document Folder")
+        if not folder:
+            return
+        existing = [self._doc_folders_list.item(i).text() for i in range(self._doc_folders_list.count())]
+        if folder not in existing:
+            self._doc_folders_list.addItem(folder)
+
+    def _remove_document_folder(self) -> None:
+        row = self._doc_folders_list.currentRow()
+        if row >= 0:
+            self._doc_folders_list.takeItem(row)
 
     def _build_integrations_tab(self) -> QWidget:
         w = QWidget()
@@ -631,6 +656,9 @@ class SettingsDialog(QDialog):
         self._proactive.setChecked(cfg.privacy.proactive_mode)
         self._mem_learning.setChecked(cfg.privacy.memory_learning_enabled)
         self._quiet_hours.setChecked(cfg.privacy.quiet_hours_enabled)
+        self._doc_folders_list.clear()
+        for folder in cfg.privacy.document_folders:
+            self._doc_folders_list.addItem(folder)
         self._refresh_memory_list()
         self._mobile_enabled.setChecked(cfg.mobile.enabled)
         self._mobile_lan.setChecked(cfg.mobile.bind_lan)
@@ -813,12 +841,14 @@ class SettingsDialog(QDialog):
             start_minimized=self._start_minimized.isChecked(),
             start_with_windows=self._start_windows.isChecked(),
         )
+        doc_folders = [self._doc_folders_list.item(i).text() for i in range(self._doc_folders_list.count())]
         self._cm.update(
             "privacy",
             context_awareness_enabled=self._ctx_aware.isChecked(),
             proactive_mode=self._proactive.isChecked(),
             memory_learning_enabled=self._mem_learning.isChecked(),
             quiet_hours_enabled=self._quiet_hours.isChecked(),
+            document_folders=doc_folders,
         )
         self._cm.update(
             "mobile",

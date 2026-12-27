@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from ai.tools import ToolDefinition, ToolRegistry
+from config.settings import ConfigManager
 from security.permissions import RiskLevel
+from tasks.doc_qa import search_chosen_documents
 from tasks.engine import TaskEngine
 from tasks.morning_brief import build_morning_brief
 from tasks.productivity import ProductivityStore, organize_folder, read_document
@@ -12,6 +14,7 @@ def register_phase7_tools(
     registry: ToolRegistry,
     productivity: ProductivityStore,
     engine: TaskEngine,
+    config_manager: ConfigManager | None = None,
 ) -> None:
     def _add_todo(title: str = "", priority: str = "normal", **kwargs) -> str:
         t = (title or kwargs.get("task") or "").strip()
@@ -57,6 +60,11 @@ def register_phase7_tools(
     def _morning_brief(location: str = "", **kwargs) -> str:
         return build_morning_brief(productivity, location=str(location or ""))
 
+    def _ask_my_documents(query: str = "", **kwargs) -> str:
+        q = (query or kwargs.get("question") or "").strip()
+        folders = config_manager.config.privacy.document_folders if config_manager else []
+        return search_chosen_documents(q, allowed_folders=folders)
+
     registry.register(ToolDefinition("add_task", "Add a task to your personal to-do list (title, priority)", RiskLevel.LOW, _add_todo))
     registry.register(ToolDefinition("list_tasks", "List pending tasks on your to-do list", RiskLevel.LOW, _list_todos))
     registry.register(ToolDefinition("complete_task", "Mark a task as completed by ID (todo_id)", RiskLevel.LOW, _complete_todo))
@@ -71,6 +79,15 @@ def register_phase7_tools(
             "Get a morning brief with reminders, to-dos, important emails, and weather (optional location)",
             RiskLevel.LOW,
             _morning_brief,
+            allow_remote=False,
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            "ask_my_documents",
+            "Search only your chosen document folders and return excerpts with exact source filenames (query)",
+            RiskLevel.LOW,
+            _ask_my_documents,
             allow_remote=False,
         )
     )

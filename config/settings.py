@@ -16,7 +16,7 @@ LOGS_DIR = BASE_DIR / "logs"
 CONFIG_FILE = DATA_DIR / "config.json"
 
 
-@dataclass
+@dataclass  
 class AIConfig:
     provider: str = "nvidia"
     base_url: str = "https://integrate.api.nvidia.com/v1"
@@ -64,6 +64,7 @@ class PrivacyConfig:
     quiet_hours_enabled: bool = False
     quiet_hours_start: str = "22:00"
     quiet_hours_end: str = "08:00"
+    document_folders: list[str] = field(default_factory=list)
 
 
 @dataclass
