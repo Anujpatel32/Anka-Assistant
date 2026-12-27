@@ -194,8 +194,6 @@ def route_direct_command(user_text: str) -> RoutedToolCall | None:
         if routed is not None:
             return routed
 
-    return _route_hindi_hinglish(text, low)
-
     if low in ("mute", "unmute", "mute volume", "unmute volume"):
         return RoutedToolCall("control_volume", {"action": "mute"})
     if low in ("volume up", "increase volume", "louder"):
@@ -203,4 +201,4 @@ def route_direct_command(user_text: str) -> RoutedToolCall | None:
     if low in ("volume down", "decrease volume", "quieter"):
         return RoutedToolCall("control_volume", {"action": "down"})
 
-    return None
+    return _route_hindi_hinglish(text, low)

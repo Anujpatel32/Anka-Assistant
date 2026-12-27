@@ -43,7 +43,7 @@ from security.audit import ActionHistoryStore
 from security.credentials import CredentialStore
 from security.permissions import ActionRequest, PermissionManager, RiskLevel
 from security.voice_permission import VoicePermissionVerifier
-from tasks.engine import TaskEngine
+from tasks.engine import PlanStep, TaskEngine, TaskPlan
 from tasks.productivity import ProductivityStore
 from tasks.registry import register_phase7_tools
 from voice.pipeline import VoicePipeline
@@ -398,11 +398,11 @@ class AnkaController(QObject):
         )
 
     def handle_mobile_command(self, text: str) -> None:
-        """Handle a command originating from the mobile companion (remote origin)."""
-        self.handle_user_message(text, origin="remote")
+        """Handle a command originating from the Keystore-approved mobile companion."""
+        self.handle_user_message(text, origin="approved_phone")
 
     def handle_user_message(self, text: str, origin: str = "local") -> None:
-        resolved_origin = "local" if origin == "local" else "remote"
+        resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
         cleaned = text.strip()
         if not cleaned:
             return
@@ -464,15 +464,10 @@ class AnkaController(QObject):
                 if resolved_origin == "local":
                     app_ctx = self._context_mgr.build_context_for_query(cleaned)
                     mem_ctx = self._memory_mgr.build_memory_context(cleaned)
-                    tool_docs = self._tool_docs
                 else:
                     app_ctx = ""
                     mem_ctx = ""
-                    tool_docs = "\n".join(
-                        f"- {t.name} ({t.risk.value}): {t.description}"
-                        for t in self._tools.list_tools()
-                        if t.allow_remote
-                    )
+                tool_docs = self._tool_docs
                 extra_parts = [
                     f"Available PC tools:\n{tool_docs}\n"
                     'To run a single tool, reply ONLY with [[TOOL_CALL]]{"tool": "<name>", "args": {...}}[[/TOOL_CALL]].\n'
@@ -545,7 +540,7 @@ class AnkaController(QObject):
         executed_calls: set[tuple[str, str]] | None = None,
         origin: str = "remote",
     ) -> None:
-        resolved_origin = "local" if origin == "local" else "remote"
+        resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
         if executed_calls is None:
             executed_calls = set()
         sig_key = (tool_name, json.dumps(args, sort_keys=True, default=str))
@@ -779,7 +774,7 @@ class AnkaController(QObject):
 
     def run_task_plan(self, plan: TaskPlan, step_args: list[dict] | None = None, origin: str = "local") -> None:
         """Display all planned steps before execution, track progress, and allow Stop."""
-        resolved_origin = "local" if origin == "local" else "remote"
+        resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
         self._task_plan_started.emit(plan.goal, [s.description for s in plan.steps])
         self._state_changed.emit(OrbState.EXECUTING)
 

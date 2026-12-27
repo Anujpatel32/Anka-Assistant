@@ -72,7 +72,7 @@ class TaskEngine:
         on_progress: Callable[[PlanStep], None] | None = None,
         origin: str = "remote",
     ) -> TaskExecutionReport:
-        resolved_origin = "local" if origin == "local" else "remote"
+        resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
         self._cancel_event.clear()
         args_list = step_args or [{} for _ in plan.steps]
         results: list[str] = []

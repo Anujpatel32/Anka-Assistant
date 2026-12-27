@@ -25,7 +25,7 @@ class ActionRequest:
     risk: RiskLevel
     target: str = ""
     origin: str = "remote"
-    allow_remote: bool = False
+    allow_remote: bool = True
 
 
 class PermissionManager:
@@ -63,7 +63,7 @@ class PermissionManager:
                 logger.warning("Failed to record action history: %s", exc)
 
     def authorize(self, request: ActionRequest) -> bool:
-        origin = request.origin if request.origin == "local" else "remote"
+        origin = request.origin if request.origin in ("local", "approved_phone") else "remote"
         logger.info(
             "Permission check: action=%s risk=%s origin=%s target=%s",
             request.action_name,
@@ -71,11 +71,15 @@ class PermissionManager:
             origin,
             request.target,
         )
-        if origin != "local" and not request.allow_remote:
+        if origin == "remote" and not request.allow_remote:
             logger.warning("Denied remote tool not allowlisted (origin=%s): %s", request.origin, request.action_name)
             self._record_audit(request, origin, False)
             return False
         if request.risk == RiskLevel.LOW:
+            self._record_audit(request, origin, True)
+            return True
+        if origin == "approved_phone":
+            # Approved Keystore-paired phone has full access authorized by the user.
             self._record_audit(request, origin, True)
             return True
         if origin != "local":

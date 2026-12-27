@@ -104,3 +104,23 @@ def test_task_plan_regex_parses_multi_step_response() -> None:
     parsed = _parse_tool_json(m.group(1))
     assert parsed["goal"] == "Check files"
     assert len(parsed["steps"]) == 2
+
+
+def test_controller_dispatch_multi_tool_calls_uses_plan_step() -> None:
+    from unittest.mock import MagicMock
+    from core.controller import AnkaController
+
+    ctrl = AnkaController.__new__(AnkaController)
+    ctrl._stream_error = MagicMock()
+    ctrl.run_task_plan = MagicMock()
+
+    ctrl._dispatch_multi_tool_calls(
+        "Check price",
+        ['{"tool": "search_web", "args": {"query": "Campus Vulture"}}', '{"tool": "list_tasks", "args": {}}'],
+        origin="local",
+    )
+    ctrl._stream_error.emit.assert_not_called()
+    ctrl.run_task_plan.assert_called_once()
+    plan = ctrl.run_task_plan.call_args.args[0]
+    assert len(plan.steps) == 2
+    assert plan.steps[0].tool_name == "search_web"

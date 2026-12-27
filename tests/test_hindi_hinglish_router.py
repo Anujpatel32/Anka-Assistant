@@ -56,4 +56,8 @@ def test_english_commands_remain_intact() -> None:
     assert route_direct_command("close this tab").args["action"] == "close_tab"  # type: ignore[union-attr]
     assert route_direct_command("scroll down").args["clicks"] < 0  # type: ignore[union-attr]
     assert route_direct_command("read my morning mails").tool_name == "search_emails"  # type: ignore[union-attr]
+    assert route_direct_command("volume up").args["action"] == "up"  # type: ignore[union-attr]
+    assert route_direct_command("volume down").args["action"] == "down"  # type: ignore[union-attr]
+    assert route_direct_command("mute volume").args["action"] == "mute"  # type: ignore[union-attr]
+    assert route_direct_command("unmute volume").args["action"] == "mute"  # type: ignore[union-attr]
     assert route_direct_command("mujhe python samjhao") is None

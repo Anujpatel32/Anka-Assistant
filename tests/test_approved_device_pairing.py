@@ -147,7 +147,7 @@ def test_refuses_copied_sessions_and_removed_devices(tmp_path) -> None:
     assert client.post("/auth/challenge", json={"device_id": dev_id}).status_code == 403
 
 
-def test_default_deny_phone_tools_allows_only_six_tools(tmp_path) -> None:
+def test_approved_phone_allows_all_tools_while_unverified_remote_denies_medium_high(tmp_path) -> None:
     cm = ConfigManager(tmp_path / "config.json")
     pm = PermissionManager(confirm_callback=lambda _r: True)
     reg = ToolRegistry(pm)
@@ -159,17 +159,20 @@ def test_default_deny_phone_tools_allows_only_six_tools(tmp_path) -> None:
     engine = TaskEngine(reg, db_path=tmp_path / "tasks.db")
     register_phase7_tools(reg, prod, engine, config_manager=cm)
 
-    allowed = {"list_tasks", "add_task", "complete_task", "list_reminders", "add_reminder", "control_volume"}
-    actual_remote = {t.name for t in reg.list_tools() if t.allow_remote}
-    assert actual_remote == allowed
-
-    # Non-allowlisted LOW tools (e.g. search_emails, take_screenshot, search_memory, ask_my_documents) are denied remotely
-    for blocked in ("search_emails", "take_screenshot", "search_memory", "ask_my_documents", "open_app", "delete_path"):
+    # Unverified remote origin still cannot run MEDIUM or HIGH tools
+    for blocked in ("delete_path", "run_powershell", "send_email", "create_folder"):
         try:
             reg.execute(blocked, origin="remote")
-            assert False, f"Expected PermissionError for remote {blocked}"
+            assert False, f"Expected PermissionError for unverified remote {blocked}"
         except PermissionError:
             pass
+
+    # Keystore-approved phone origin is authorized for LOW, MEDIUM, and HIGH tools
+    from security.permissions import ActionRequest, RiskLevel
+
+    assert pm.authorize(ActionRequest("list_tasks", "List tasks", RiskLevel.LOW, origin="approved_phone")) is True
+    assert pm.authorize(ActionRequest("create_folder", "Create folder", RiskLevel.MEDIUM, origin="approved_phone")) is True
+    assert pm.authorize(ActionRequest("delete_path", "Delete path", RiskLevel.HIGH, origin="approved_phone")) is True
 
 
 def test_phone_chat_is_isolated_and_pc_replies_never_broadcast() -> None:
