@@ -51,6 +51,10 @@ _TOOL_CALL_RE = re.compile(
     r"\[?\[TOOL_CALL\]\]?\s*(\{.*\})\s*\]?\s*(?:\[?\[/TOOL_CALL\]?\]?|$)",
     re.DOTALL,
 )
+_TASK_PLAN_RE = re.compile(
+    r"\[?\[TASK_PLAN\]\]?\s*(\{.*\})\s*\]?\s*(?:\[?\[/TASK_PLAN\]?\]?|$)",
+    re.DOTALL,
+)
 
 
 def _parse_tool_json(raw: str) -> dict:
@@ -395,7 +399,9 @@ class AnkaController(QObject):
                 app_ctx = self._context_mgr.build_context_for_query(cleaned)
                 mem_ctx = self._memory_mgr.build_memory_context(cleaned)
                 extra_parts = [
-                    f"Available PC tools:\n{self._tool_docs}\nTo run a single tool, reply ONLY with [[TOOL_CALL]]{{\"tool\": \"<name>\", \"args\": {{...}}}}[[/TOOL_CALL]]."
+                    f"Available PC tools:\n{self._tool_docs}\n"
+                    'To run a single tool, reply ONLY with [[TOOL_CALL]]{"tool": "<name>", "args": {...}}[[/TOOL_CALL]].\n'
+                    'For multi-step tasks, reply ONLY with [[TASK_PLAN]]{"goal": "<goal>", "steps": [{"description": "<step>", "tool": "<name>", "args": {...}}]}[[/TASK_PLAN]].'
                 ]
                 if mem_ctx:
                     extra_parts.append(mem_ctx)
@@ -423,6 +429,14 @@ class AnkaController(QObject):
                     on_chunk=_on_chunk,
                     extra_context="\n\n".join(extra_parts),
                 )
+                plan_match = _TASK_PLAN_RE.search(reply)
+                if plan_match:
+                    self._dispatch_task_plan_json(plan_match.group(1).strip())
+                    return
+                all_calls = re.findall(r"\[?\[TOOL_CALL\]\]?\s*(\{.*?\})\s*(?:\[?\[/TOOL_CALL\]?\]?|$)", reply, re.DOTALL)
+                if len(all_calls) > 1:
+                    self._dispatch_multi_tool_calls(cleaned, all_calls)
+                    return
                 match = _TOOL_CALL_RE.search(reply)
                 if match:
                     self._execute_tool_call(
@@ -623,6 +637,42 @@ class AnkaController(QObject):
         self._task_engine.cancel()
         self.interrupt_all()
         self._system_note.emit("Task stopped by user.")
+
+    def _dispatch_task_plan_json(self, raw_json: str) -> None:
+        try:
+            payload = _parse_tool_json(raw_json)
+            goal = str(payload.get("goal") or "Multi-step task")
+            raw_steps = payload.get("steps") or []
+            steps: list[PlanStep] = []
+            step_args: list[dict] = []
+            for idx, item in enumerate(raw_steps, start=1):
+                if not isinstance(item, dict):
+                    continue
+                tname = str(item.get("tool") or "").strip() or None
+                desc = str(item.get("description") or tname or f"Step {idx}")
+                args = item.get("args") if isinstance(item.get("args"), dict) else {}
+                steps.append(PlanStep(id=idx, description=desc, tool_name=tname))
+                step_args.append(dict(args))
+            if not steps:
+                self._stream_error.emit("Task plan had no executable steps.")
+                return
+            self.run_task_plan(TaskPlan(goal=goal, steps=steps), step_args=step_args)
+        except Exception as exc:
+            self._stream_error.emit(f"Failed to parse task plan: {exc}")
+
+    def _dispatch_multi_tool_calls(self, goal: str, raw_calls: list[str]) -> None:
+        try:
+            steps: list[PlanStep] = []
+            step_args: list[dict] = []
+            for idx, raw in enumerate(raw_calls, start=1):
+                payload = _parse_tool_json(raw)
+                tname = str(payload["tool"])
+                args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+                steps.append(PlanStep(id=idx, description=f"Run {tname}", tool_name=tname))
+                step_args.append(dict(args))
+            self.run_task_plan(TaskPlan(goal=goal[:60], steps=steps), step_args=step_args)
+        except Exception as exc:
+            self._stream_error.emit(f"Failed to parse multi-step tools: {exc}")
 
     def run_task_plan(self, plan: TaskPlan, step_args: list[dict] | None = None) -> None:
         """Display all planned steps before execution, track progress, and allow Stop."""
