@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Callable
 
 from config.settings import ConfigManager
+from core.alerts import PhoneAlertMonitor
 from tasks.productivity import ProductivityStore
 
 logger = logging.getLogger("anka.agents.proactive")
@@ -29,11 +30,13 @@ class ProactiveAgent:
         productivity_store: ProductivityStore,
         on_notify: Callable[[str], None],
         interval_seconds: float = 30.0,
+        alert_monitor: PhoneAlertMonitor | None = None,
     ) -> None:
         self._cm = config_manager
         self._store = productivity_store
         self._on_notify = on_notify
         self._interval = interval_seconds
+        self._alerts = alert_monitor or PhoneAlertMonitor()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -60,6 +63,11 @@ class ProactiveAgent:
             msg = f"Reminder: {rem['message']}"
             notifications.append(msg)
             self._on_notify(msg)
+
+        if self._cm.config.mobile.enabled:
+            for alert in self._alerts.check_once():
+                notifications.append(alert)
+                self._on_notify(alert)
         return notifications
 
     def _run(self) -> None:
