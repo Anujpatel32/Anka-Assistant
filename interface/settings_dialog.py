@@ -1,0 +1,695 @@
+"""Comprehensive Settings dialog for ANKA."""
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ai.provider import AIProviderError, NvidiaProvider
+from config.settings import ConfigManager
+from core.resources import get_resource_snapshot
+from integrations.gmail import (
+    GMAIL_CREDENTIALS_FILE,
+    authenticate_gmail,
+    disconnect_gmail,
+    has_oauth_client_file,
+    is_gmail_configured,
+)
+from memory.learner import MemoryManager
+from mobile.server import build_pairing_url, get_local_lan_ip
+from security.credentials import CredentialStore
+from voice.pipeline import VoicePipeline
+
+
+def _set_windows_startup(enabled: bool) -> None:
+    """Enable or disable ANKA auto-start in Windows Registry (HKCU)."""
+    try:
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                main_py = Path(__file__).resolve().parent.parent / "main.py"
+                cmd = f'"{sys.executable}" "{main_py}"'
+                winreg.SetValueEx(key, "ANKA_Assistant", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, "ANKA_Assistant")
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+
+def _list_microphones() -> list[tuple[int | None, str]]:
+    devices: list[tuple[int | None, str]] = [(None, "System Default")]
+    try:
+        import sounddevice as sd
+
+        for idx, dev in enumerate(sd.query_devices()):
+            if dev.get("max_input_channels", 0) > 0:
+                devices.append((idx, f"{idx}: {dev['name']}"))
+    except Exception:
+        pass
+    return devices
+
+
+class SettingsDialog(QDialog):
+    """Tabbed settings interface for AI, Voice, Startup, Memory, Integrations, and Resources."""
+
+    settings_saved = Signal()
+    clear_history_requested = Signal()
+    _test_finished = Signal(bool, str)
+    _models_loaded = Signal(list, str)
+    _enroll_status = Signal(str, bool)
+    _gmail_auth_finished = Signal(bool, str)
+
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        voice_pipeline: VoicePipeline | None = None,
+        memory_manager: MemoryManager | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._cm = config_manager
+        self._voice_pipeline = voice_pipeline
+        self._memory_mgr = memory_manager
+        self.setWindowTitle("ANKA Settings")
+        self.setMinimumSize(540, 480)
+        self._build_ui()
+        self._load_values()
+        self._test_finished.connect(self._on_test_finished)
+        self._models_loaded.connect(self._on_models_loaded)
+        self._enroll_status.connect(self._on_enroll_status)
+        self._gmail_auth_finished.connect(self._on_gmail_auth_finished)
+
+        self._res_timer = QTimer(self)
+        self._res_timer.setInterval(2000)
+        self._res_timer.timeout.connect(self._refresh_resources)
+        self._res_timer.start()
+        self._refresh_resources()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._res_timer.stop()
+        super().closeEvent(event)
+
+    def _build_ui(self) -> None:
+        self.setStyleSheet(
+            """
+            QDialog { background-color: #16161b; color: #f0f0f4; font-family: 'Segoe UI'; }
+            QTabWidget::pane { border: 1px solid #2e2e38; background: #1a1a20; border-radius: 6px; }
+            QTabBar::tab { background: #22222a; color: #c0c0cc; padding: 7px 12px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
+            QTabBar::tab:selected { background: #9e1b24; color: #ffffff; }
+            QLabel { color: #e4e4ec; }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+                background: #23232c; color: #ffffff; border: 1px solid #383846; border-radius: 5px; padding: 5px 8px;
+            }
+            QPushButton {
+                background: #282833; color: #f0f0f5; border: 1px solid #3d3d4d; border-radius: 6px; padding: 6px 14px;
+            }
+            QPushButton:hover { background: #343442; }
+            QPushButton#SaveBtn { background: #b8202c; border-color: #d9303e; font-weight: 600; }
+            QCheckBox { color: #e4e4ec; spacing: 8px; }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        self._tabs = QTabWidget()
+        root.addWidget(self._tabs)
+
+        self._tabs.addTab(self._build_ai_tab(), "AI")
+        self._tabs.addTab(self._build_voice_tab(), "Voice")
+        self._tabs.addTab(self._build_startup_tab(), "Startup & UI")
+        self._tabs.addTab(self._build_memory_tab(), "Memory & Privacy")
+        self._tabs.addTab(self._build_integrations_tab(), "Integrations")
+        self._tabs.addTab(self._build_resources_tab(), "Resources")
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("Save Settings")
+        btn_save.setObjectName("SaveBtn")
+        btn_save.clicked.connect(self._save)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
+        root.addLayout(btn_row)
+
+    def _build_ai_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setSpacing(10)
+
+        self._ai_base_url = QLineEdit()
+        self._ai_model = QComboBox()
+        self._ai_model.setEditable(True)
+        self._ai_model.addItems(
+            [
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                "qwen/qwen4-35b-a3b",
+            ]
+        )
+        model_row = QHBoxLayout()
+        model_row.addWidget(self._ai_model, stretch=1)
+        self._btn_refresh_models = QPushButton("Refresh")
+        self._btn_refresh_models.setToolTip("Fetch live available models from NVIDIA API")
+        self._btn_refresh_models.clicked.connect(self._refresh_models)
+        model_row.addWidget(self._btn_refresh_models)
+        self._ai_key = QLineEdit()
+        self._ai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ai_key.setPlaceholderText("Stored securely in Windows Credential Manager")
+
+        key_row = QHBoxLayout()
+        key_row.addWidget(self._ai_key, stretch=1)
+        self._btn_test = QPushButton("Test Connection")
+        self._btn_test.clicked.connect(self._test_ai_connection)
+        key_row.addWidget(self._btn_test)
+
+        self._ai_length = QComboBox()
+        self._ai_length.addItems(["short", "medium", "detailed"])
+
+        self._ai_temp = QDoubleSpinBox()
+        self._ai_temp.setRange(0.0, 1.5)
+        self._ai_temp.setSingleStep(0.1)
+
+        form.addRow("NVIDIA Base URL:", self._ai_base_url)
+        form.addRow("Model:", model_row)
+        form.addRow("NVIDIA API Key:", key_row)
+        form.addRow("Default Response Length:", self._ai_length)
+        form.addRow("Temperature:", self._ai_temp)
+        return w
+
+    def _build_voice_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setSpacing(10)
+
+        self._voice_enabled = QCheckBox("Enable voice input & output")
+        self._voice_mode = QComboBox()
+        self._voice_mode.addItems(["push_to_talk", "continuous", "wake_word"])
+
+        self._wake_word = QLineEdit()
+        self._mic_combo = QComboBox()
+        for dev_idx, dev_name in _list_microphones():
+            self._mic_combo.addItem(dev_name, dev_idx)
+
+        self._speech_rate = QSlider(Qt.Orientation.Horizontal)
+        self._speech_rate.setRange(110, 260)
+        self._speech_vol = QSlider(Qt.Orientation.Horizontal)
+        self._speech_vol.setRange(10, 100)
+
+        self._voice_lang = QComboBox()
+        self._voice_lang.addItems(["auto", "en", "hi"])
+
+        self._barge_in = QCheckBox("Allow interrupting ANKA while speaking (Barge-in)")
+        self._speaker_verify = QCheckBox("Speaker verification (respond only to enrolled voice)")
+
+        enroll_row = QHBoxLayout()
+        self._btn_enroll = QPushButton("Enroll Voice (3 samples)")
+        self._btn_enroll.clicked.connect(self._start_voice_enrollment)
+        self._btn_clear_voice = QPushButton("Clear Voiceprint")
+        self._btn_clear_voice.clicked.connect(self._clear_voiceprint)
+        self._lbl_voiceprint = QLabel("Not enrolled")
+        enroll_row.addWidget(self._btn_enroll)
+        enroll_row.addWidget(self._btn_clear_voice)
+        enroll_row.addWidget(self._lbl_voiceprint, stretch=1)
+
+        form.addRow("", self._voice_enabled)
+        form.addRow("Listening Mode:", self._voice_mode)
+        form.addRow("Wake Word:", self._wake_word)
+        form.addRow("Microphone:", self._mic_combo)
+        form.addRow("Speech Speed:", self._speech_rate)
+        form.addRow("Speech Volume:", self._speech_vol)
+        form.addRow("Language:", self._voice_lang)
+        form.addRow("", self._barge_in)
+        form.addRow("", self._speaker_verify)
+        form.addRow("Voice Enrollment:", enroll_row)
+        return w
+
+    def _build_startup_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setSpacing(10)
+
+        self._user_name = QLineEdit()
+        self._always_on_top = QCheckBox("Keep Red Orb always on top")
+        self._start_minimized = QCheckBox("Start minimized to system tray")
+        self._start_windows = QCheckBox("Start ANKA automatically with Windows")
+        self._orb_size = QSpinBox()
+        self._orb_size.setRange(56, 160)
+
+        form.addRow("Your Name:", self._user_name)
+        form.addRow("Orb Size (px):", self._orb_size)
+        form.addRow("", self._always_on_top)
+        form.addRow("", self._start_minimized)
+        form.addRow("", self._start_windows)
+        return w
+
+    def _build_memory_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setSpacing(10)
+
+        self._ctx_aware = QCheckBox("Enable context awareness (active window / authorized screen)")
+        self._proactive = QCheckBox("Enable proactive suggestions & reminders")
+        self._mem_learning = QCheckBox("Allow ANKA to learn preferences locally (SQLite)")
+        self._quiet_hours = QCheckBox("Enable quiet hours for proactive notifications")
+
+        btn_clear = QPushButton("Clear Conversation History")
+        btn_clear.clicked.connect(self._on_clear_history)
+
+        self._mem_search = QLineEdit()
+        self._mem_search.setPlaceholderText("Search stored memories...")
+        self._mem_search.textChanged.connect(self._refresh_memory_list)
+        self._mem_list = QListWidget()
+        self._mem_list.setMaximumHeight(130)
+
+        mem_btns = QHBoxLayout()
+        btn_del_mem = QPushButton("Delete Selected")
+        btn_del_mem.clicked.connect(self._delete_selected_memory)
+        btn_export_mem = QPushButton("Export JSON")
+        btn_export_mem.clicked.connect(self._export_memories)
+        btn_clear_mem = QPushButton("Clear All Memories")
+        btn_clear_mem.clicked.connect(self._clear_all_memories)
+        mem_btns.addWidget(btn_del_mem)
+        mem_btns.addWidget(btn_export_mem)
+        mem_btns.addWidget(btn_clear_mem)
+
+        form.addRow("", self._ctx_aware)
+        form.addRow("", self._proactive)
+        form.addRow("", self._mem_learning)
+        form.addRow("", self._quiet_hours)
+        form.addRow("History:", btn_clear)
+        form.addRow("Search Memory:", self._mem_search)
+        form.addRow("Stored Facts:", self._mem_list)
+        form.addRow("", mem_btns)
+        return w
+
+    def _build_integrations_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        self._lbl_gmail_status = QLabel()
+        self._refresh_gmail_status_label()
+
+        gmail_btns = QHBoxLayout()
+        self._btn_connect_gmail = QPushButton("Connect Gmail")
+        self._btn_connect_gmail.clicked.connect(self._connect_gmail)
+        self._btn_disconnect_gmail = QPushButton("Disconnect Gmail")
+        self._btn_disconnect_gmail.clicked.connect(self._disconnect_gmail)
+        gmail_btns.addWidget(self._btn_connect_gmail)
+        gmail_btns.addWidget(self._btn_disconnect_gmail)
+        gmail_btns.addStretch()
+
+        # Phone-to-PC Companion controls (Phase 8)
+        self._mobile_enabled = QCheckBox("Enable Phone-to-PC Local Companion Server")
+        self._mobile_enabled.toggled.connect(self._on_mobile_toggled)
+        self._mobile_lan = QCheckBox("Allow local Wi-Fi (LAN) connections (required for phone)")
+        self._mobile_port = QSpinBox()
+        self._mobile_port.setRange(1024, 65535)
+        self._mobile_port.valueChanged.connect(lambda _v: self._refresh_mobile_qr())
+        self._mobile_remote_url = QLineEdit()
+        self._mobile_remote_url.setPlaceholderText("Optional Tailscale / Tunnel URL (for outside Wi-Fi)")
+        self._mobile_remote_url.textChanged.connect(lambda _t: self._refresh_mobile_qr())
+        self._mobile_token = QLineEdit()
+        self._mobile_token.setReadOnly(True)
+        btn_copy_link = QPushButton("Copy Link")
+        btn_copy_link.clicked.connect(self._copy_mobile_link)
+        btn_regen_tok = QPushButton("Regenerate Token")
+        btn_regen_tok.clicked.connect(self._regen_mobile_token)
+        tok_row = QHBoxLayout()
+        tok_row.addWidget(self._mobile_token, stretch=1)
+        tok_row.addWidget(btn_copy_link)
+        tok_row.addWidget(btn_regen_tok)
+
+        self._lbl_mobile_url = QLineEdit()
+        self._lbl_mobile_url.setReadOnly(True)
+        self._lbl_qr = QLabel()
+        self._lbl_qr.setFixedSize(160, 160)
+        self._lbl_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_qr.setStyleSheet("background: #ffffff; border-radius: 8px;")
+
+        info = QLabel(
+            "<b>Scan QR or open link on your phone (same Wi-Fi):</b><br>"
+            "Enable the server, click <b>Save Settings</b>, then scan the QR code.<br>"
+            "If Windows Firewall prompts, allow Python on Private networks."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(self._lbl_gmail_status)
+        layout.addLayout(gmail_btns)
+        layout.addWidget(self._mobile_enabled)
+        layout.addWidget(self._mobile_lan)
+        port_row = QHBoxLayout()
+        port_row.addWidget(QLabel("Port:"))
+        port_row.addWidget(self._mobile_port)
+        port_row.addWidget(self._lbl_mobile_url, stretch=1)
+        layout.addLayout(port_row)
+        layout.addWidget(self._mobile_remote_url)
+        layout.addLayout(tok_row)
+        qr_row = QHBoxLayout()
+        qr_row.addWidget(self._lbl_qr)
+        qr_row.addWidget(info, stretch=1)
+        layout.addLayout(qr_row)
+        layout.addStretch()
+        return w
+
+    def _refresh_gmail_status_label(self) -> None:
+        if is_gmail_configured():
+            status = "Connected (local OAuth token present)"
+        elif has_oauth_client_file():
+            status = "OAuth client ready — click Connect Gmail to authorize"
+        else:
+            status = f"Not connected (missing {GMAIL_CREDENTIALS_FILE.name})"
+        self._lbl_gmail_status.setText(f"<b>Gmail (OAuth 2.0):</b> {status}")
+
+    def _connect_gmail(self) -> None:
+        self._btn_connect_gmail.setEnabled(False)
+        self._btn_connect_gmail.setText("Authorizing...")
+
+        def _worker() -> None:
+            ok, msg = authenticate_gmail(open_console_if_missing=True)
+            self._gmail_auth_finished.emit(ok, msg)
+
+        threading.Thread(target=_worker, name="ANKA-GmailAuth", daemon=True).start()
+
+    def _on_gmail_auth_finished(self, ok: bool, msg: str) -> None:
+        self._btn_connect_gmail.setEnabled(True)
+        self._btn_connect_gmail.setText("Connect Gmail")
+        self._refresh_gmail_status_label()
+        if ok:
+            QMessageBox.information(self, "Gmail OAuth", msg)
+        else:
+            QMessageBox.warning(self, "Gmail OAuth", msg)
+
+    def _disconnect_gmail(self) -> None:
+        ok, msg = disconnect_gmail()
+        self._refresh_gmail_status_label()
+        QMessageBox.information(self, "Gmail", msg)
+
+    def _on_mobile_toggled(self, checked: bool) -> None:
+        if checked and not self._mobile_lan.isChecked():
+            self._mobile_lan.setChecked(True)
+
+    def _refresh_mobile_qr(self) -> None:
+        if not hasattr(self, "_lbl_qr"):
+            return
+        url = build_pairing_url(
+            self._mobile_port.value(),
+            self._mobile_token.text().strip(),
+            remote_url=self._mobile_remote_url.text().strip(),
+        )
+        self._lbl_mobile_url.setText(url)
+        try:
+            import qrcode
+
+            qr = qrcode.QRCode(border=4, box_size=1)
+            qr.add_data(url)
+            qr.make(fit=True)
+            matrix = qr.get_matrix()
+            n = len(matrix)
+            cell = max(2, 152 // n)
+            img_size = cell * n
+            img = QImage(img_size, img_size, QImage.Format.Format_RGB32)
+            img.fill(QColor(255, 255, 255))
+            p = QPainter(img)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0))
+            for r in range(n):
+                for c in range(n):
+                    if matrix[r][c]:
+                        p.drawRect(c * cell, r * cell, cell, cell)
+            p.end()
+            self._lbl_qr.setPixmap(QPixmap.fromImage(img))
+        except Exception:
+            self._lbl_qr.setText("QR unavailable")
+
+    def _copy_mobile_link(self) -> None:
+        QGuiApplication.clipboard().setText(self._lbl_mobile_url.text())
+        QMessageBox.information(self, "Phone Companion", "Pairing link copied to clipboard.")
+
+    def _regen_mobile_token(self) -> None:
+        self._mobile_token.setText(CredentialStore.regenerate_mobile_token())
+        self._refresh_mobile_qr()
+
+    def _build_resources_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self._lbl_proc_ram = QLabel("-")
+        self._lbl_proc_cpu = QLabel("-")
+        self._lbl_sys_ram = QLabel("-")
+        self._lbl_sys_cpu = QLabel("-")
+
+        form.addRow("ANKA RAM Usage:", self._lbl_proc_ram)
+        form.addRow("ANKA CPU Usage:", self._lbl_proc_cpu)
+        form.addRow("System RAM Usage:", self._lbl_sys_ram)
+        form.addRow("System CPU Usage:", self._lbl_sys_cpu)
+        return w
+
+    def _refresh_resources(self) -> None:
+        snap = get_resource_snapshot()
+        self._lbl_proc_ram.setText(f"{snap.process_ram_mb} MB")
+        self._lbl_proc_cpu.setText(f"{snap.process_cpu_percent}%")
+        self._lbl_sys_ram.setText(f"{snap.system_ram_percent}%")
+        self._lbl_sys_cpu.setText(f"{snap.system_cpu_percent}%")
+
+    def _load_values(self) -> None:
+        cfg = self._cm.config
+        self._ai_base_url.setText(cfg.ai.base_url)
+        self._ai_model.setCurrentText(cfg.ai.model)
+        existing_key = CredentialStore.get_nvidia_api_key() or ""
+        self._ai_key.setText(existing_key)
+        self._ai_length.setCurrentText(cfg.ai.response_length)
+        self._ai_temp.setValue(cfg.ai.temperature)
+
+        self._voice_enabled.setChecked(cfg.voice.enabled)
+        self._voice_mode.setCurrentText(cfg.voice.listening_mode)
+        self._wake_word.setText(cfg.voice.wake_word)
+        idx = self._mic_combo.findData(cfg.voice.mic_device_index)
+        if idx >= 0:
+            self._mic_combo.setCurrentIndex(idx)
+        self._speech_rate.setValue(cfg.voice.speech_rate)
+        self._speech_vol.setValue(int(cfg.voice.speech_volume * 100))
+        self._voice_lang.setCurrentText(cfg.voice.language)
+        self._barge_in.setChecked(cfg.voice.barge_in_enabled)
+        self._speaker_verify.setChecked(cfg.voice.speaker_verification_enabled)
+        if self._voice_pipeline is not None and self._voice_pipeline.speaker.is_enrolled():
+            self._lbl_voiceprint.setText("Enrolled")
+        else:
+            self._lbl_voiceprint.setText("Not enrolled")
+
+        self._user_name.setText(cfg.user_name)
+        self._orb_size.setValue(cfg.ui.orb_size)
+        self._always_on_top.setChecked(cfg.ui.always_on_top)
+        self._start_minimized.setChecked(cfg.ui.start_minimized)
+        self._start_windows.setChecked(cfg.ui.start_with_windows)
+
+        self._ctx_aware.setChecked(cfg.privacy.context_awareness_enabled)
+        self._proactive.setChecked(cfg.privacy.proactive_mode)
+        self._mem_learning.setChecked(cfg.privacy.memory_learning_enabled)
+        self._quiet_hours.setChecked(cfg.privacy.quiet_hours_enabled)
+        self._refresh_memory_list()
+        self._mobile_enabled.setChecked(cfg.mobile.enabled)
+        self._mobile_lan.setChecked(cfg.mobile.bind_lan)
+        self._mobile_port.setValue(cfg.mobile.port)
+        self._mobile_remote_url.setText(cfg.mobile.remote_url)
+        self._mobile_token.setText(CredentialStore.get_or_create_mobile_token())
+        self._refresh_mobile_qr()
+
+    def _test_ai_connection(self) -> None:
+        key = self._ai_key.text().strip()
+        base_url = self._ai_base_url.text().strip()
+        model = self._ai_model.currentText().strip()
+        self._btn_test.setEnabled(False)
+        self._btn_test.setText("Testing...")
+
+        def _worker() -> None:
+            provider = NvidiaProvider(api_key=key, base_url=base_url, model=model, timeout=35.0)
+            ok, msg = provider.test_connection()
+            self._test_finished.emit(ok, msg)
+
+        threading.Thread(target=_worker, name="ANKA-TestConn", daemon=True).start()
+
+    def _on_test_finished(self, ok: bool, msg: str) -> None:
+        self._btn_test.setEnabled(True)
+        self._btn_test.setText("Test Connection")
+        if ok:
+            QMessageBox.information(self, "NVIDIA API", msg)
+        else:
+            QMessageBox.warning(self, "NVIDIA API", msg)
+
+    def _refresh_models(self) -> None:
+        key = self._ai_key.text().strip()
+        base_url = self._ai_base_url.text().strip()
+        self._btn_refresh_models.setEnabled(False)
+        self._btn_refresh_models.setText("Loading...")
+
+        def _worker() -> None:
+            provider = NvidiaProvider(api_key=key, base_url=base_url, timeout=15.0)
+            try:
+                models = provider.list_models()
+                self._models_loaded.emit(models, "")
+            except AIProviderError as exc:
+                self._models_loaded.emit([], str(exc))
+
+        threading.Thread(target=_worker, name="ANKA-ListModels", daemon=True).start()
+
+    def _on_models_loaded(self, models: list, error: str) -> None:
+        self._btn_refresh_models.setEnabled(True)
+        self._btn_refresh_models.setText("Refresh")
+        if error:
+            QMessageBox.warning(self, "Refresh Models", error)
+            return
+        if not models:
+            QMessageBox.information(self, "Refresh Models", "No models returned by NVIDIA API.")
+            return
+        current = self._ai_model.currentText().strip()
+        self._ai_model.clear()
+        self._ai_model.addItems(models)
+        if current:
+            self._ai_model.setCurrentText(current)
+        QMessageBox.information(self, "Refresh Models", f"Loaded {len(models)} live models from NVIDIA.")
+
+    def _start_voice_enrollment(self) -> None:
+        if self._voice_pipeline is None:
+            QMessageBox.warning(self, "Voice Enrollment", "Voice pipeline is unavailable.")
+            return
+        self._btn_enroll.setEnabled(False)
+        self._lbl_voiceprint.setText("Speak 3 short phrases...")
+
+        def _worker() -> None:
+            samples = []
+            for idx in range(1, 4):
+                self._enroll_status.emit(f"Recording sample {idx}/3...", False)
+                res = self._voice_pipeline.enroll_voice_sample(duration_seconds=2.5)
+                if res is not None:
+                    samples.append(res)
+            ok = self._voice_pipeline.speaker.enroll_samples(samples)
+            self._enroll_status.emit("Enrolled" if ok else "Enrollment failed (try again)", True)
+
+        threading.Thread(target=_worker, name="ANKA-Enroll", daemon=True).start()
+
+    def _on_enroll_status(self, status_text: str, finished: bool) -> None:
+        self._lbl_voiceprint.setText(status_text)
+        if finished:
+            self._btn_enroll.setEnabled(True)
+
+    def _clear_voiceprint(self) -> None:
+        if self._voice_pipeline is not None:
+            self._voice_pipeline.speaker.clear()
+        self._lbl_voiceprint.setText("Not enrolled")
+
+    def _on_clear_history(self) -> None:
+        self.clear_history_requested.emit()
+        QMessageBox.information(self, "ANKA", "Conversation history cleared.")
+
+    def _refresh_memory_list(self) -> None:
+        if not hasattr(self, "_mem_list"):
+            return
+        self._mem_list.clear()
+        if self._memory_mgr is None:
+            return
+        q = self._mem_search.text().strip()
+        items = self._memory_mgr.search(q, limit=50) if q else self._memory_mgr.store.list_memories(limit=50)
+        for m in items:
+            item = QListWidgetItem(f"[{m.category}] {m.key}: {m.content}")
+            item.setData(Qt.ItemDataRole.UserRole, m.id)
+            self._mem_list.addItem(item)
+
+    def _delete_selected_memory(self) -> None:
+        if self._memory_mgr is None:
+            return
+        cur = self._mem_list.currentItem()
+        if cur is None:
+            return
+        mem_id = cur.data(Qt.ItemDataRole.UserRole)
+        if mem_id is not None:
+            self._memory_mgr.store.delete_memory(int(mem_id))
+            self._refresh_memory_list()
+
+    def _export_memories(self) -> None:
+        if self._memory_mgr is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export ANKA Memories", "anka_memories.json", "JSON Files (*.json)")
+        if path:
+            self._memory_mgr.store.export_memory(Path(path))
+            QMessageBox.information(self, "Export Memory", f"Exported memories to {path}")
+
+    def _clear_all_memories(self) -> None:
+        if self._memory_mgr is None:
+            return
+        ans = QMessageBox.question(self, "Clear Memories", "Permanently delete all stored memories?")
+        if ans == QMessageBox.StandardButton.Yes:
+            self._memory_mgr.store.clear_memories()
+            self._refresh_memory_list()
+
+    def _save(self) -> None:
+        CredentialStore.set_nvidia_api_key(self._ai_key.text())
+        self._cm.update("root", user_name=self._user_name.text().strip() or "User")
+        self._cm.update(
+            "ai",
+            base_url=self._ai_base_url.text().strip(),
+            model=self._ai_model.currentText().strip(),
+            response_length=self._ai_length.currentText(),
+            temperature=self._ai_temp.value(),
+        )
+        self._cm.update(
+            "voice",
+            enabled=self._voice_enabled.isChecked(),
+            listening_mode=self._voice_mode.currentText(),
+            wake_word=self._wake_word.text().strip().lower() or "hey anka",
+            mic_device_index=self._mic_combo.currentData(),
+            speech_rate=self._speech_rate.value(),
+            speech_volume=round(self._speech_vol.value() / 100.0, 2),
+            language=self._voice_lang.currentText(),
+            barge_in_enabled=self._barge_in.isChecked(),
+            speaker_verification_enabled=self._speaker_verify.isChecked(),
+        )
+        self._cm.update(
+            "ui",
+            orb_size=self._orb_size.value(),
+            always_on_top=self._always_on_top.isChecked(),
+            start_minimized=self._start_minimized.isChecked(),
+            start_with_windows=self._start_windows.isChecked(),
+        )
+        self._cm.update(
+            "privacy",
+            context_awareness_enabled=self._ctx_aware.isChecked(),
+            proactive_mode=self._proactive.isChecked(),
+            memory_learning_enabled=self._mem_learning.isChecked(),
+            quiet_hours_enabled=self._quiet_hours.isChecked(),
+        )
+        self._cm.update(
+            "mobile",
+            enabled=self._mobile_enabled.isChecked(),
+            bind_lan=self._mobile_lan.isChecked(),
+            port=self._mobile_port.value(),
+            remote_url=self._mobile_remote_url.text().strip(),
+        )
+        _set_windows_startup(self._start_windows.isChecked())
+        self.settings_saved.emit()
+        self.accept()

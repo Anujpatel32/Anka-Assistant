@@ -1,0 +1,52 @@
+"""Tool registry and selection for ANKA capabilities."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import inspect
+from typing import Any, Callable
+
+from security.permissions import ActionRequest, PermissionManager, RiskLevel
+
+
+@dataclass
+class ToolDefinition:
+    name: str
+    description: str
+    risk: RiskLevel
+    handler: Callable[..., Any]
+
+
+class ToolRegistry:
+    """Registers and executes tools behind PermissionManager checks."""
+
+    def __init__(self, permission_manager: PermissionManager) -> None:
+        self._permissions = permission_manager
+        self._tools: dict[str, ToolDefinition] = {}
+
+    def register(self, tool: ToolDefinition) -> None:
+        self._tools[tool.name] = tool
+
+    def list_tools(self) -> list[ToolDefinition]:
+        return list(self._tools.values())
+
+    def get(self, name: str) -> ToolDefinition | None:
+        return self._tools.get(name)
+
+    def execute(self, tool_name: str, target: str = "", **kwargs: Any) -> Any:
+        tool = self._tools.get(tool_name)
+        if tool is None:
+            raise KeyError(f"Unknown tool: {tool_name}")
+        req = ActionRequest(
+            action_name=tool.name,
+            description=tool.description,
+            risk=tool.risk,
+            target=target,
+        )
+        if not self._permissions.authorize(req):
+            raise PermissionError(f"Action '{tool.name}' was not authorized.")
+        sig = inspect.signature(tool.handler)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            return tool.handler(**kwargs)
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        return tool.handler(**filtered)

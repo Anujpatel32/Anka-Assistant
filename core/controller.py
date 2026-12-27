@@ -1,0 +1,642 @@
+"""Application controller wiring UI, AI brain, and interruptible voice."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+import webbrowser
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QMessageBox
+
+from ai.generator import ResponseGenerator
+from ai.provider import AIProviderError, NvidiaProvider
+from ai.tools import ToolRegistry
+from agents.proactive import ProactiveAgent
+from automation.intent_router import route_direct_command
+from automation.registry import register_phase3_tools
+from config.settings import ConfigManager
+from context.manager import ContextManager
+from integrations.gmail import (
+    GOOGLE_CLOUD_OAUTH_CLIENTS_URL,
+    GmailCredentialsMissingError,
+    GmailNotConnectedError,
+    authenticate_gmail,
+)
+from integrations.registry import register_phase6_tools
+from integrations.whatsapp import cancel_whatsapp_draft, confirm_send_whatsapp, prepare_whatsapp_message
+from memory.learner import MemoryManager
+from memory.tools import register_memory_tools
+from mobile.server import MobileBridge, MobileServerManager
+from core.events import OrbState
+from interface.chat_panel import ChatPanel
+from interface.orb_widget import RedOrbWidget
+from interface.settings_dialog import SettingsDialog
+from interface.tray import AnkaSystemTray
+from security.credentials import CredentialStore
+from security.permissions import ActionRequest, PermissionManager
+from tasks.engine import TaskEngine
+from tasks.productivity import ProductivityStore
+from tasks.registry import register_phase7_tools
+from voice.pipeline import VoicePipeline
+
+logger = logging.getLogger("anka.controller")
+
+_TOOL_CALL_RE = re.compile(
+    r"\[?\[TOOL_CALL\]\]?\s*(\{.*\})\s*\]?\s*(?:\[?\[/TOOL_CALL\]?\]?|$)",
+    re.DOTALL,
+)
+
+
+def _parse_tool_json(raw: str) -> dict:
+    """Parse tool JSON and repair common missing-brace LLM typos."""
+    cleaned = raw.strip().rstrip("]")
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        if cleaned.count("{") > cleaned.count("}"):
+            cleaned += "}" * (cleaned.count("{") - cleaned.count("}"))
+        return json.loads(cleaned)
+
+
+class AnkaController(QObject):
+    """Coordinates UI, AI streaming, and interruptible voice across threads."""
+
+    _state_changed = Signal(object)
+    _stream_started = Signal()
+    _stream_chunk = Signal(str)
+    _stream_finished = Signal(str)
+    _stream_error = Signal(str)
+    _voice_transcribed = Signal(str)
+    _system_note = Signal(str)
+    _barge_in_triggered = Signal()
+    _confirm_requested = Signal(object, object, object)
+    _proactive_alert = Signal(str)
+    _mobile_command = Signal(str)
+    _mobile_control = Signal(str)
+
+    def __init__(self, config_manager: ConfigManager) -> None:
+        super().__init__()
+        self._cm = config_manager
+        cfg = self._cm.config
+
+        self._permissions = PermissionManager(confirm_callback=self._confirm_on_ui_thread)
+        self._tools = ToolRegistry(self._permissions)
+        register_phase3_tools(self._tools)
+        register_phase6_tools(self._tools)
+        self._memory_mgr = MemoryManager(self._cm)
+        register_memory_tools(self._tools, self._memory_mgr)
+        self._productivity = ProductivityStore()
+        self._task_engine = TaskEngine(self._tools)
+        register_phase7_tools(self._tools, self._productivity, self._task_engine)
+        self._proactive = ProactiveAgent(
+            self._cm,
+            self._productivity,
+            on_notify=self._proactive_alert.emit,
+        )
+        self._context_mgr = ContextManager(self._cm)
+        self._mobile_server = MobileServerManager(
+            bridge=MobileBridge(
+                on_command=self._mobile_command.emit,
+                on_control=self._mobile_control.emit,
+                get_status=lambda: {"state": self.orb.state.value},
+                on_mobile_chat=lambda msg: self._generator.generate_stream(user_text=msg),
+            ),
+            token_provider=CredentialStore.get_or_create_mobile_token,
+        )
+        if cfg.mobile.enabled:
+            host = "0.0.0.0" if cfg.mobile.bind_lan else "127.0.0.1"
+            self._mobile_server.start(host=host, port=cfg.mobile.port)
+        self._last_external_hwnd: int = 0
+        self._request_lock = threading.Lock()
+        self._last_request_text: str = ""
+        self._last_request_ts: float = 0.0
+        self._pending_confirmation: dict | None = None
+        self._tool_docs = "\n".join(
+            f"- {t.name} ({t.risk.value}): {t.description}" for t in self._tools.list_tools()
+        )
+
+        api_key = CredentialStore.get_nvidia_api_key() or ""
+        provider = NvidiaProvider(
+            api_key=api_key,
+            base_url=cfg.ai.base_url,
+            model=cfg.ai.model,
+        )
+        self._generator = ResponseGenerator(config_manager=self._cm, provider=provider)
+        self._voice = VoicePipeline(config_manager=self._cm)
+        self._voice.set_barge_in_callback(self._barge_in_triggered.emit)
+        self._voice.tts.set_callbacks(
+            on_start=lambda: self._state_changed.emit(OrbState.SPEAKING),
+            on_done=self._on_tts_done,
+        )
+
+        # UI components
+        self.orb = RedOrbWidget(size=cfg.ui.orb_size, always_on_top=cfg.ui.always_on_top)
+        self.chat = ChatPanel()
+        self.tray = AnkaSystemTray()
+
+        self._position_orb()
+        self._connect_signals()
+
+        if not cfg.ui.start_minimized:
+            self.orb.show()
+        self.tray.show()
+
+        if not api_key:
+            self.chat.append_system_note(
+                "Welcome! Please add your NVIDIA API key in Settings -> AI to start chatting."
+            )
+
+        self._proactive.start()
+        self._voice.start_background_listener(
+            on_command=self._voice_transcribed.emit,
+            on_wake_detected=lambda: self._state_changed.emit(OrbState.LISTENING),
+            is_busy=lambda: self.orb.state in (OrbState.THINKING, OrbState.SPEAKING, OrbState.EXECUTING),
+        )
+
+    def _position_orb(self) -> None:
+        cfg = self._cm.config.ui
+        if cfg.orb_x is not None and cfg.orb_y is not None:
+            self.orb.move(cfg.orb_x, cfg.orb_y)
+            return
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geom = screen.availableGeometry()
+            x = geom.right() - self.orb.width() - 32
+            y = geom.bottom() - self.orb.height() - 32
+            self.orb.move(x, y)
+
+    def _connect_signals(self) -> None:
+        # Internal thread-safe UI signals
+        self._state_changed.connect(self._apply_state)
+        self._stream_started.connect(self.chat.begin_assistant_message)
+        self._stream_chunk.connect(self.chat.append_assistant_chunk)
+        self._stream_finished.connect(self._on_ai_finished)
+        self._stream_error.connect(self._on_ai_error)
+        self._voice_transcribed.connect(self.handle_user_message)
+        self._system_note.connect(self.chat.append_system_note)
+        self._barge_in_triggered.connect(self._on_barge_in)
+        self._confirm_requested.connect(self._show_confirm_dialog)
+        self._proactive_alert.connect(self._on_proactive_alert)
+        self._mobile_command.connect(self.handle_user_message)
+        self._mobile_control.connect(self._on_mobile_control)
+
+        # Orb signals
+        self.orb.clicked.connect(self.toggle_chat)
+        self.orb.settings_requested.connect(self.open_settings)
+        self.orb.listen_requested.connect(self.start_listening)
+        self.orb.pause_toggled.connect(self.toggle_pause)
+        self.orb.exit_requested.connect(self.shutdown)
+        self.orb.position_changed.connect(self._on_orb_moved)
+
+        # Chat signals
+        self.chat.message_submitted.connect(self.handle_user_message)
+        self.chat.voice_requested.connect(self.start_listening)
+        self.chat.interrupt_requested.connect(self.interrupt_all)
+        self.chat.settings_requested.connect(self.open_settings)
+        self.chat.clear_requested.connect(self._generator.context.clear)
+
+        # Tray signals
+        self.tray.toggle_orb_requested.connect(self.toggle_orb)
+        self.tray.open_chat_requested.connect(self.show_chat)
+        self.tray.listen_requested.connect(self.start_listening)
+        self.tray.pause_toggled.connect(self.toggle_pause)
+        self.tray.settings_requested.connect(self.open_settings)
+        self.tray.exit_requested.connect(self.shutdown)
+
+    def _apply_state(self, state: OrbState) -> None:
+        self.orb.set_state(state)
+        self.chat.set_state(state)
+
+    def _on_orb_moved(self, x: int, y: int) -> None:
+        self._cm.update("ui", orb_x=x, orb_y=y)
+        if self.chat.isVisible():
+            self._anchor_chat_near_orb()
+
+    def _anchor_chat_near_orb(self) -> None:
+        orb_pos = self.orb.pos()
+        cx = max(12, orb_pos.x() - self.chat.width() + self.orb.width())
+        cy = max(12, orb_pos.y() - self.chat.height() - 8)
+        self.chat.move(cx, cy)
+
+    def toggle_orb(self) -> None:
+        if self.orb.isVisible():
+            self.orb.hide()
+        else:
+            self.orb.show()
+
+    def show_chat(self) -> None:
+        self._capture_last_external_hwnd()
+        self._context_mgr.snapshot_foreground()
+        self._anchor_chat_near_orb()
+        self.chat.show()
+        self.chat.raise_()
+        self.chat.activateWindow()
+
+    def toggle_chat(self) -> None:
+        if self.chat.isVisible():
+            self.chat.hide()
+        else:
+            self.show_chat()
+
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(
+            self._cm,
+            voice_pipeline=self._voice,
+            memory_manager=self._memory_mgr,
+            parent=self.chat if self.chat.isVisible() else None,
+        )
+        dlg.settings_saved.connect(self._reload_after_settings)
+        dlg.clear_history_requested.connect(self._generator.context.clear)
+        dlg.exec()
+
+    def _reload_after_settings(self) -> None:
+        cfg = self._cm.config
+        api_key = CredentialStore.get_nvidia_api_key() or ""
+        self._generator.set_provider(
+            NvidiaProvider(api_key=api_key, base_url=cfg.ai.base_url, model=cfg.ai.model)
+        )
+        self._voice.apply_config()
+        self.orb.set_always_on_top(cfg.ui.always_on_top)
+        self._mobile_server.stop()
+        if cfg.mobile.enabled:
+            host = "0.0.0.0" if cfg.mobile.bind_lan else "127.0.0.1"
+            self._mobile_server.start(host=host, port=cfg.mobile.port)
+
+    def toggle_pause(self) -> None:
+        paused = not self._voice.is_paused
+        self._voice.set_paused(paused)
+        self.orb.set_paused(paused)
+        self.tray.set_paused(paused)
+        self._system_note.emit("Listening paused." if paused else "Listening resumed.")
+
+    def interrupt_all(self) -> None:
+        self._generator.cancel_current()
+        self._voice.interrupt()
+        self._state_changed.emit(OrbState.IDLE)
+
+    def _on_barge_in(self) -> None:
+        self._generator.cancel_current()
+        self._system_note.emit("Interrupted — listening...")
+        self.start_listening()
+
+    def _on_tts_done(self) -> None:
+        self._voice._barge_stop.set()
+        if self.orb.state == OrbState.SPEAKING:
+            self._state_changed.emit(OrbState.IDLE)
+
+    def start_listening(self) -> None:
+        if self._voice.is_paused:
+            self._system_note.emit("Listening is currently paused.")
+            return
+        self._capture_last_external_hwnd()
+        self._context_mgr.snapshot_foreground()
+        self.interrupt_all()
+
+    def _capture_last_external_hwnd(self) -> None:
+        import os
+        from context.active_window import get_active_window
+
+        win = get_active_window()
+        if win is not None and win.pid != os.getpid():
+            self._last_external_hwnd = win.hwnd
+        self._state_changed.emit(OrbState.LISTENING)
+
+        def _worker() -> None:
+            text = self._voice.listen_once()
+            if text:
+                self._voice_transcribed.emit(text)
+            else:
+                self._state_changed.emit(OrbState.IDLE)
+
+        threading.Thread(target=_worker, name="ANKA-Listen", daemon=True).start()
+
+    def _confirm_on_ui_thread(self, request: ActionRequest) -> bool:
+        done = threading.Event()
+        result = [False]
+        self._confirm_requested.emit(request, done, result)
+        done.wait(timeout=60.0)
+        return result[0]
+
+    def _show_confirm_dialog(self, request: ActionRequest, done: threading.Event, result: list[bool]) -> None:
+        target_line = f"\nTarget: {request.target}" if request.target else ""
+        ans = QMessageBox.question(
+            self.chat if self.chat.isVisible() else None,
+            f"ANKA Permission ({request.risk.value.upper()} risk)",
+            f"Allow ANKA to run '{request.action_name}'?\n\n{request.description}{target_line}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        result[0] = ans == QMessageBox.StandardButton.Yes
+        done.set()
+
+    def handle_user_message(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        with self._request_lock:
+            now = time.monotonic()
+            if cleaned == self._last_request_text and (now - self._last_request_ts) < 1.5:
+                logger.info("Ignored duplicate rapid user request: %s", cleaned)
+                return
+            self._last_request_text = cleaned
+            self._last_request_ts = now
+
+        self.interrupt_all()
+        self.chat.append_user_message(cleaned)
+
+        # Handle conversational yes/no confirmation for pending sensitive actions
+        if self._pending_confirmation is not None:
+            low_ans = cleaned.lower().rstrip(".!?")
+            yes_words = {"yes", "yeah", "yep", "sure", "ok", "okay", "send", "send it", "confirm", "do it", "haan", "ha", "bhej do", "kar do"}
+            no_words = {"no", "nope", "cancel", "stop", "don't", "dont", "abort", "nahi", "mat bhejo", "rehne do"}
+            if low_ans in yes_words or low_ans.startswith("yes "):
+                pending = self._pending_confirmation
+                self._pending_confirmation = None
+                threading.Thread(
+                    target=lambda: self._execute_confirmed_pending(pending),
+                    name="ANKA-Confirm",
+                    daemon=True,
+                ).start()
+                return
+            if low_ans in no_words or low_ans.startswith("no ") or "cancel" in low_ans:
+                pending = self._pending_confirmation
+                self._pending_confirmation = None
+                if pending.get("type") == "whatsapp_send":
+                    cancel_whatsapp_draft()
+                self._stream_finished.emit("Cancelled.")
+                return
+            self._pending_confirmation = None
+
+        self._state_changed.emit(OrbState.THINKING)
+
+        request_id = uuid.uuid4().hex[:8]
+        executed_calls: set[tuple[str, str]] = set()
+
+        def _worker() -> None:
+            routed = route_direct_command(cleaned)
+            if routed is not None:
+                args = dict(routed.args)
+                if routed.tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
+                    args.setdefault("fallback_hwnd", self._last_external_hwnd)
+                self._execute_tool_dict(routed.tool_name, args, request_id=request_id, executed_calls=executed_calls)
+                return
+
+            try:
+                app_ctx = self._context_mgr.build_context_for_query(cleaned)
+                mem_ctx = self._memory_mgr.build_memory_context(cleaned)
+                extra_parts = [
+                    f"Available PC tools:\n{self._tool_docs}\nTo run a single tool, reply ONLY with [[TOOL_CALL]]{{\"tool\": \"<name>\", \"args\": {{...}}}}[[/TOOL_CALL]]."
+                ]
+                if mem_ctx:
+                    extra_parts.append(mem_ctx)
+                if app_ctx:
+                    extra_parts.append(app_ctx)
+
+                buffered: list[str] = []
+                streaming_to_ui = {"active": False}
+
+                def _on_chunk(chunk: str) -> None:
+                    if streaming_to_ui["active"]:
+                        self._stream_chunk.emit(chunk)
+                        return
+                    buffered.append(chunk)
+                    joined = "".join(buffered).lstrip()
+                    # Wait until we know this isn't a [[TOOL_CALL]] before streaming to UI
+                    if len(joined) >= 16 and not joined.startswith("["):
+                        streaming_to_ui["active"] = True
+                        self._stream_started.emit()
+                        self._stream_chunk.emit("".join(buffered))
+                        buffered.clear()
+
+                reply = self._generator.generate_stream(
+                    user_text=cleaned,
+                    on_chunk=_on_chunk,
+                    extra_context="\n\n".join(extra_parts),
+                )
+                match = _TOOL_CALL_RE.search(reply)
+                if match:
+                    self._execute_tool_call(
+                        match.group(1).strip(),
+                        request_id=request_id,
+                        executed_calls=executed_calls,
+                    )
+                    return
+                if buffered and not streaming_to_ui["active"]:
+                    self._stream_started.emit()
+                    self._stream_chunk.emit("".join(buffered))
+                if not reply.strip():
+                    self._stream_error.emit("AI returned an empty response. Please try again.")
+                    return
+                self._stream_finished.emit(reply)
+            except AIProviderError as exc:
+                self._stream_error.emit(str(exc))
+            except Exception as exc:
+                logger.exception("Unexpected AI error")
+                self._stream_error.emit(f"Unexpected error: {exc}")
+
+        threading.Thread(target=_worker, name=f"ANKA-AI-{request_id}", daemon=True).start()
+
+    def _execute_tool_dict(
+        self,
+        tool_name: str,
+        args: dict,
+        depth: int = 0,
+        request_id: str = "",
+        executed_calls: set[tuple[str, str]] | None = None,
+    ) -> None:
+        if executed_calls is None:
+            executed_calls = set()
+        sig_key = (tool_name, json.dumps(args, sort_keys=True, default=str))
+        if sig_key in executed_calls:
+            logger.info("[%s] Skipped duplicate tool call: %s", request_id, tool_name)
+            return
+        executed_calls.add(sig_key)
+
+        self._state_changed.emit(OrbState.EXECUTING)
+        try:
+            if tool_name == "send_whatsapp":
+                recipient = str(args.get("recipient", "")).strip()
+                message = str(args.get("message", "")).strip()
+                ok, prep_msg = prepare_whatsapp_message(recipient, message)
+                if not ok:
+                    self._stream_finished.emit(prep_msg)
+                    return
+                self._pending_confirmation = {
+                    "type": "whatsapp_send",
+                    "recipient": recipient,
+                    "message": message,
+                }
+                prompt = f"I've typed '{message}' for {recipient}. Should I send it?"
+                self._generator.context.add_assistant_message(prompt)
+                self._stream_finished.emit(prompt)
+                return
+
+            if tool_name in ("send_email", "send_messenger"):
+                desc = (
+                    f"send email to {args.get('to', '')} with subject '{args.get('subject', '')}'"
+                    if tool_name == "send_email"
+                    else f"send Messenger reply to {args.get('recipient', '')}"
+                )
+                self._pending_confirmation = {"type": "tool", "tool_name": tool_name, "args": args}
+                prompt = f"Ready to {desc}. Should I send it?"
+                self._generator.context.add_assistant_message(prompt)
+                self._stream_finished.emit(prompt)
+                return
+
+            if tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
+                args.setdefault("fallback_hwnd", self._last_external_hwnd)
+            if tool_name in ("send_email", "draft_email"):
+                target = f"To: {args.get('to', '')} | Subject: {args.get('subject', '')}\n{args.get('body', '')[:300]}"
+            elif tool_name in ("send_whatsapp", "send_messenger"):
+                target = f"To: {args.get('recipient', '')}\nMessage: {args.get('message', '')[:300]}"
+            else:
+                target = str(next(iter(args.values()), ""))
+            res = self._tools.execute(tool_name, target=target, **args)
+            res_text = "\n".join(res) if isinstance(res, list) else str(res)
+            self._generator.context.add_assistant_message(f"[Executed {tool_name}]: {res_text[:500]}")
+            self._system_note.emit(f"[{request_id}:{tool_name}] {res_text}")
+
+            if depth < 2 and tool_name in (
+                "list_windows",
+                "list_directory",
+                "search_files",
+                "read_webpage",
+                "search_web",
+                "read_article",
+                "search_emails",
+                "read_email",
+                "search_memory",
+                "read_document",
+                "list_tasks",
+                "list_reminders",
+                "task_history",
+            ):
+                self._state_changed.emit(OrbState.THINKING)
+                follow_up = self._generator.generate_stream(
+                    user_text=(
+                        f"Tool '{tool_name}' returned:\n{res_text[:2500]}\n"
+                        f"Summarize the actual result concisely for the user. Do not call '{tool_name}' again."
+                    ),
+                    on_chunk=lambda c: self._stream_chunk.emit(c),
+                    extra_context=f"Available PC tools:\n{self._tool_docs}\nOnly emit [[TOOL_CALL]] if a different follow-up action is strictly needed.",
+                )
+                m2 = _TOOL_CALL_RE.search(follow_up)
+                if m2:
+                    self._execute_tool_call(
+                        m2.group(1).strip(),
+                        depth=depth + 1,
+                        request_id=request_id,
+                        executed_calls=executed_calls,
+                    )
+                    return
+                self._stream_finished.emit(follow_up)
+                return
+
+            self._stream_finished.emit(res_text if len(res_text) < 220 else f"Done running {tool_name}.")
+        except GmailCredentialsMissingError:
+            webbrowser.open(GOOGLE_CLOUD_OAUTH_CLIENTS_URL)
+            msg = (
+                "Your Gmail account is not connected yet. Please complete Google authorization to continue. "
+                "Download your Desktop App OAuth client JSON from Google Cloud Console and save it as data/gmail_credentials.json."
+            )
+            self._system_note.emit(msg)
+            self._stream_finished.emit(msg)
+        except GmailNotConnectedError:
+            ok, auth_msg = authenticate_gmail(open_console_if_missing=False)
+            if ok:
+                # Retry once after successful OAuth
+                executed_calls.discard(sig_key)
+                self._execute_tool_dict(tool_name, args, depth=depth, request_id=request_id, executed_calls=executed_calls)
+                return
+            msg = f"Your Gmail account is not connected yet. Please complete Google authorization to continue. ({auth_msg})"
+            self._system_note.emit(msg)
+            self._stream_finished.emit(msg)
+        except PermissionError as exc:
+            self._generator.context.add_assistant_message(f"[Tool {tool_name} cancelled]: {exc}")
+            self._system_note.emit(f"Action cancelled: {exc}")
+            self._stream_finished.emit("Action cancelled because permission was not granted.")
+        except Exception as exc:
+            self._generator.context.add_assistant_message(f"[Tool {tool_name} failed]: {exc}")
+            self._stream_error.emit(f"Tool execution failed: {exc}")
+
+    def _execute_confirmed_pending(self, pending: dict) -> None:
+        self._state_changed.emit(OrbState.EXECUTING)
+        try:
+            if pending.get("type") == "whatsapp_send":
+                res = confirm_send_whatsapp()
+                self._generator.context.add_assistant_message(res)
+                self._stream_finished.emit(res)
+                return
+            tname = str(pending["tool_name"])
+            targs = dict(pending.get("args") or {})
+            tool = self._tools.get(tname)
+            if tool is None:
+                self._stream_error.emit(f"Unknown tool: {tname}")
+                return
+            res = tool.handler(**targs)
+            res_text = str(res)
+            self._generator.context.add_assistant_message(f"[Executed {tname}]: {res_text[:500]}")
+            self._stream_finished.emit(res_text)
+        except Exception as exc:
+            self._stream_error.emit(f"Failed to send: {exc}")
+
+    def _execute_tool_call(
+        self,
+        raw_json: str,
+        depth: int = 0,
+        request_id: str = "",
+        executed_calls: set[tuple[str, str]] | None = None,
+    ) -> None:
+        try:
+            payload = _parse_tool_json(raw_json)
+            tool_name = str(payload["tool"])
+            args = payload.get("args") or {}
+            if not isinstance(args, dict):
+                args = {}
+            self._execute_tool_dict(tool_name, args, depth=depth, request_id=request_id, executed_calls=executed_calls)
+        except Exception as exc:
+            self._stream_error.emit(f"Tool execution failed: {exc}")
+
+    def _on_ai_finished(self, reply: str) -> None:
+        self.chat.end_assistant_message()
+        if reply:
+            self._mobile_server.broadcast_message(f"ANKA: {reply}")
+        if reply and self._cm.config.voice.enabled and not self._voice.is_paused:
+            self._voice.speak(reply)
+        else:
+            self._state_changed.emit(OrbState.IDLE)
+
+    def _on_ai_error(self, error_msg: str) -> None:
+        self.chat.end_assistant_message()
+        self._state_changed.emit(OrbState.ERROR)
+        self.chat.append_system_note(f"Error: {error_msg}")
+
+    def _on_proactive_alert(self, msg: str) -> None:
+        self.chat.append_system_note(msg)
+        self.tray.showMessage("ANKA", msg)
+        self._mobile_server.broadcast_message(msg)
+
+    def _on_mobile_control(self, action: str) -> None:
+        if action == "pause" and not self._voice.is_paused:
+            self.toggle_pause()
+        elif action == "resume" and self._voice.is_paused:
+            self.toggle_pause()
+        elif action == "stop":
+            self.interrupt_all()
+            self._task_engine.cancel()
+
+    def shutdown(self) -> None:
+        self._mobile_server.stop()
+        self._proactive.stop()
+        self._task_engine.cancel()
+        self.interrupt_all()
+        self._voice.shutdown()
+        self.tray.hide()
+        self.chat.close()
+        self.orb.close()
+        QGuiApplication.quit()
