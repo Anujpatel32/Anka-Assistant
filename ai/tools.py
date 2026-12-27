@@ -38,6 +38,7 @@ class ToolRegistry:
         tool = self._tools.get(tool_name)
         if tool is None:
             raise KeyError(f"Unknown tool: {tool_name}")
+        effective_risk = tool.risk_evaluator(kwargs) if tool.risk_evaluator else tool.risk
         req = ActionRequest(
             action_name=tool.name,
             description=tool.description,
