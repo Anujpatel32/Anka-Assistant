@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QProgressBar,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -22,6 +24,7 @@ class ChatPanel(QWidget):
     message_submitted = Signal(str)
     voice_requested = Signal()
     interrupt_requested = Signal()
+    stop_task_requested = Signal()
     settings_requested = Signal()
     clear_requested = Signal()
 
@@ -125,6 +128,35 @@ class ChatPanel(QWidget):
         self._transcript.setReadOnly(True)
         layout.addWidget(self._transcript, stretch=1)
 
+        # Multi-step task progress panel (shown when a TaskPlan runs)
+        self._task_box = QWidget()
+        self._task_box.setStyleSheet(
+            "background-color: #1b1b22; border: 1px solid #3a2328; border-radius: 8px; padding: 4px;"
+        )
+        task_layout = QVBoxLayout(self._task_box)
+        task_layout.setContentsMargins(8, 6, 8, 6)
+        task_layout.setSpacing(4)
+        task_hdr = QHBoxLayout()
+        self._task_goal_label = QLabel("Task")
+        self._task_goal_label.setStyleSheet("font-weight: 600; color: #ff8a93; border: none;")
+        self._btn_stop_task = QPushButton("Stop")
+        self._btn_stop_task.setObjectName("PrimaryBtn")
+        self._btn_stop_task.setFixedWidth(56)
+        self._btn_stop_task.clicked.connect(self.stop_task_requested.emit)
+        task_hdr.addWidget(self._task_goal_label, stretch=1)
+        task_hdr.addWidget(self._btn_stop_task)
+        self._task_progress = QProgressBar()
+        self._task_progress.setTextVisible(True)
+        self._task_progress.setFixedHeight(14)
+        self._task_steps_list = QListWidget()
+        self._task_steps_list.setMaximumHeight(95)
+        self._task_steps_list.setStyleSheet("background: #141418; color: #e6e6ee; border: none; font-size: 9pt;")
+        task_layout.addLayout(task_hdr)
+        task_layout.addWidget(self._task_progress)
+        task_layout.addWidget(self._task_steps_list)
+        self._task_box.hide()
+        layout.addWidget(self._task_box)
+
         # Input row
         input_row = QHBoxLayout()
         self._input = QLineEdit()
@@ -202,8 +234,43 @@ class ChatPanel(QWidget):
         else:
             self.voice_requested.emit()
 
+    def show_task_plan(self, goal: str, step_descriptions: list[str]) -> None:
+        self._task_goal_label.setText(f"Task: {goal}")
+        self._task_steps_list.clear()
+        for idx, desc in enumerate(step_descriptions, start=1):
+            self._task_steps_list.addItem(f"[ ] {idx}. {desc}")
+        self._task_progress.setRange(0, max(1, len(step_descriptions)))
+        self._task_progress.setValue(0)
+        self._btn_stop_task.setEnabled(True)
+        self._task_box.show()
+
+    def update_task_step(self, step_index: int, status_value: str) -> None:
+        if 0 <= step_index < self._task_steps_list.count():
+            item = self._task_steps_list.item(step_index)
+            text = item.text()
+            body = text[4:] if len(text) > 4 and text[0] == "[" else text
+            badges = {
+                "pending": "[ ]",
+                "running": "[>]",
+                "completed": "[x]",
+                "failed": "[!]",
+                "cancelled": "[-]",
+            }
+            item.setText(f"{badges.get(status_value, '[ ]')} {body}")
+            if status_value == "completed":
+                completed = sum(
+                    1 for i in range(self._task_steps_list.count())
+                    if self._task_steps_list.item(i).text().startswith("[x]")
+                )
+                self._task_progress.setValue(completed)
+
+    def finish_task_plan(self, status_text: str) -> None:
+        self._btn_stop_task.setEnabled(False)
+        self._task_goal_label.setText(f"{self._task_goal_label.text()} ({status_text})")
+
     def _on_clear(self) -> None:
         self._transcript.clear()
+        self._task_box.hide()
         self.clear_requested.emit()
 
     def _scroll_bottom(self) -> None:
