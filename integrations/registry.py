@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ai.tools import ToolDefinition, ToolRegistry
+from integrations.calendar import create_calendar_event, list_calendar_events, update_calendar_event
 from integrations.facebook import draft_messenger_reply, open_facebook, open_messenger, send_messenger_message
 from integrations.gmail import draft_email, read_email, search_emails, send_email
 from integrations.web_search import read_article, search_web
@@ -23,6 +24,10 @@ def register_phase6_tools(registry: ToolRegistry) -> None:
         ToolDefinition("open_whatsapp", "Open WhatsApp Desktop or Web", RiskLevel.LOW, open_whatsapp),
         ToolDefinition("draft_whatsapp", "Prepare a WhatsApp message draft for review (recipient, message)", RiskLevel.LOW, draft_whatsapp_message),
         ToolDefinition("send_whatsapp", "Send an approved WhatsApp message by contact name OR phone number via WhatsApp Desktop/Web (recipient, message) — requires confirmation", RiskLevel.HIGH, send_whatsapp_message),
+        # Google Calendar
+        ToolDefinition("list_calendar_events", "List upcoming Google Calendar events (days, max_results)", RiskLevel.LOW, list_calendar_events, allow_remote=False),
+        ToolDefinition("create_calendar_event", "Create a Google Calendar event (summary, start_iso, end_iso, description, location) — requires confirmation", RiskLevel.HIGH, create_calendar_event, allow_remote=False),
+        ToolDefinition("update_calendar_event", "Update a Google Calendar event (event_id, summary, start_iso, end_iso) — requires confirmation", RiskLevel.HIGH, update_calendar_event, allow_remote=False),
         # Facebook & Messenger
         ToolDefinition("open_facebook", "Open Facebook in the browser", RiskLevel.LOW, open_facebook),
         ToolDefinition("open_messenger", "Open Facebook Messenger (optional conversation_id)", RiskLevel.LOW, open_messenger),
