@@ -21,6 +21,14 @@ def register_memory_tools(registry: ToolRegistry, memory_manager: MemoryManager)
             return "No matching memories found."
         return "\n".join(f"[{m.id}] ({m.category}) {m.key}: {m.content}" for m in items)
 
+    def _update(memory_id: int | str = 0, content: str = "", category: str = "", **kwargs) -> str:
+        mid = int(memory_id or kwargs.get("id") or 0)
+        text = (content or kwargs.get("value") or "").strip()
+        if mid <= 0 or not text:
+            raise ValueError("Valid memory_id and content are required.")
+        ok = memory_manager.store.update_memory(mid, text, category=category.strip() or None)
+        return f"Updated memory {mid}." if ok else f"Memory {mid} not found."
+
     def _delete(memory_id: int | str = 0, **kwargs) -> str:
         mid = int(memory_id or kwargs.get("id") or 0)
         if mid <= 0:
@@ -42,6 +50,15 @@ def register_memory_tools(registry: ToolRegistry, memory_manager: MemoryManager)
             "Search stored personal memories by keyword",
             RiskLevel.LOW,
             _search,
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            "update_memory",
+            "Correct or update a stored personal memory by its numeric ID (memory_id, content, optional category)",
+            RiskLevel.MEDIUM,
+            _update,
+            allow_remote=False,
         )
     )
     registry.register(

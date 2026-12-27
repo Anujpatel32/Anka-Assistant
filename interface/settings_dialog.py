@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -313,14 +314,18 @@ class SettingsDialog(QDialog):
         self._mem_search.textChanged.connect(self._refresh_memory_list)
         self._mem_list = QListWidget()
         self._mem_list.setMaximumHeight(130)
+        self._mem_list.itemDoubleClicked.connect(lambda _item: self._edit_selected_memory())
 
         mem_btns = QHBoxLayout()
+        btn_edit_mem = QPushButton("Edit Selected")
+        btn_edit_mem.clicked.connect(lambda: self._edit_selected_memory())
         btn_del_mem = QPushButton("Delete Selected")
         btn_del_mem.clicked.connect(self._delete_selected_memory)
         btn_export_mem = QPushButton("Export JSON")
         btn_export_mem.clicked.connect(self._export_memories)
         btn_clear_mem = QPushButton("Clear All Memories")
         btn_clear_mem.clicked.connect(self._clear_all_memories)
+        mem_btns.addWidget(btn_edit_mem)
         mem_btns.addWidget(btn_del_mem)
         mem_btns.addWidget(btn_export_mem)
         mem_btns.addWidget(btn_clear_mem)
@@ -781,6 +786,36 @@ class SettingsDialog(QDialog):
             item = QListWidgetItem(f"[{m.category}] {m.key}: {m.content}")
             item.setData(Qt.ItemDataRole.UserRole, m.id)
             self._mem_list.addItem(item)
+
+    def _edit_selected_memory(self, new_content: str | None = None) -> bool:
+        if self._memory_mgr is None:
+            return False
+        cur = self._mem_list.currentItem()
+        if cur is None:
+            return False
+        mem_id = cur.data(Qt.ItemDataRole.UserRole)
+        if mem_id is None:
+            return False
+        existing = self._memory_mgr.store.get_memory(int(mem_id))
+        if existing is None:
+            return False
+        if new_content is None:
+            text, ok = QInputDialog.getText(
+                self,
+                "Edit Memory",
+                f"Correct stored memory ({existing.key}):",
+                text=existing.content,
+            )
+            if not ok:
+                return False
+            new_content = text
+        cleaned = new_content.strip()
+        if not cleaned:
+            return False
+        updated = self._memory_mgr.store.update_memory(int(mem_id), cleaned)
+        if updated:
+            self._refresh_memory_list()
+        return updated
 
     def _delete_selected_memory(self) -> None:
         if self._memory_mgr is None:
