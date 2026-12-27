@@ -111,7 +111,7 @@ class AnkaController(QObject):
         register_memory_tools(self._tools, self._memory_mgr)
         self._productivity = ProductivityStore()
         self._task_engine = TaskEngine(self._tools)
-        register_phase7_tools(self._tools, self._productivity, self._task_engine)
+        register_phase7_tools(self._tools, self._productivity, self._task_engine, config_manager=self._cm)
 
         def _view_action_history(limit: int = 20) -> str:
             entries = self._audit.list_recent(limit=int(limit))
