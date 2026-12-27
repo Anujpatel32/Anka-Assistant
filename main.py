@@ -11,14 +11,16 @@ from core.controller import AnkaController
 from core.logger import setup_logging
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    start_minimized = ("--minimized" in args) or ("--tray" in args)
     setup_logging(os.getenv("ANKA_LOG_LEVEL", "INFO"))
     app = QApplication(sys.argv)
     app.setApplicationName("ANKA")
     app.setQuitOnLastWindowClosed(False)
 
     config_manager = ConfigManager()
-    controller = AnkaController(config_manager)
+    controller = AnkaController(config_manager, start_minimized=start_minimized)
     app.aboutToQuit.connect(controller.shutdown)
     return app.exec()
 

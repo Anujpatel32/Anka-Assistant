@@ -33,6 +33,7 @@ from ai.provider import AIProviderError, GroqProvider, NvidiaProvider
 from config.settings import ConfigManager
 from core.health import HealthReport, run_health_check
 from core.resources import get_resource_snapshot
+from core.startup import set_windows_startup as _set_windows_startup
 from integrations.gmail import (
     GMAIL_CREDENTIALS_FILE,
     authenticate_gmail,
@@ -47,24 +48,7 @@ from security.credentials import CredentialStore
 from voice.pipeline import VoicePipeline
 
 
-def _set_windows_startup(enabled: bool) -> None:
-    """Enable or disable ANKA auto-start in Windows Registry (HKCU)."""
-    try:
-        import winreg
-
-        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
-            if enabled:
-                main_py = Path(__file__).resolve().parent.parent / "main.py"
-                cmd = f'"{sys.executable}" "{main_py}"'
-                winreg.SetValueEx(key, "ANKA_Assistant", 0, winreg.REG_SZ, cmd)
-            else:
-                try:
-                    winreg.DeleteValue(key, "ANKA_Assistant")
-                except FileNotFoundError:
-                    pass
-    except Exception:
-        pass
+# Windows startup registration handled by core.startup.set_windows_startup
 
 
 def _list_microphones() -> list[tuple[int | None, str]]:
