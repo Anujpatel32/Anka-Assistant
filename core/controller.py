@@ -38,7 +38,8 @@ from interface.orb_widget import RedOrbWidget
 from interface.settings_dialog import SettingsDialog
 from interface.tray import AnkaSystemTray
 from security.credentials import CredentialStore
-from security.permissions import ActionRequest, PermissionManager
+from security.permissions import ActionRequest, PermissionManager, RiskLevel
+from security.voice_permission import VoicePermissionVerifier
 from tasks.engine import TaskEngine
 from tasks.productivity import ProductivityStore
 from tasks.registry import register_phase7_tools
@@ -84,7 +85,13 @@ class AnkaController(QObject):
         self._cm = config_manager
         cfg = self._cm.config
 
-        self._permissions = PermissionManager(confirm_callback=self._confirm_on_ui_thread)
+        self._voice = VoicePipeline(config_manager=self._cm)
+        self._voice_perm = VoicePermissionVerifier(
+            config_manager=self._cm,
+            voice_pipeline=self._voice,
+            on_status=self._system_note.emit,
+        )
+        self._permissions = PermissionManager(confirm_callback=self._confirm_by_voice)
         self._tools = ToolRegistry(self._permissions)
         register_phase3_tools(self._tools)
         register_phase6_tools(self._tools)
@@ -127,7 +134,6 @@ class AnkaController(QObject):
             model=cfg.ai.model,
         )
         self._generator = ResponseGenerator(config_manager=self._cm, provider=provider)
-        self._voice = VoicePipeline(config_manager=self._cm)
         self._voice.set_barge_in_callback(self._barge_in_triggered.emit)
         self._voice.tts.set_callbacks(
             on_start=lambda: self._state_changed.emit(OrbState.SPEAKING),
@@ -180,7 +186,6 @@ class AnkaController(QObject):
         self._voice_transcribed.connect(self.handle_user_message)
         self._system_note.connect(self.chat.append_system_note)
         self._barge_in_triggered.connect(self._on_barge_in)
-        self._confirm_requested.connect(self._show_confirm_dialog)
         self._proactive_alert.connect(self._on_proactive_alert)
         self._mobile_command.connect(self.handle_user_message)
         self._mobile_control.connect(self._on_mobile_control)
@@ -315,24 +320,12 @@ class AnkaController(QObject):
 
         threading.Thread(target=_worker, name="ANKA-Listen", daemon=True).start()
 
-    def _confirm_on_ui_thread(self, request: ActionRequest) -> bool:
-        done = threading.Event()
-        result = [False]
-        self._confirm_requested.emit(request, done, result)
-        done.wait(timeout=60.0)
-        return result[0]
-
-    def _show_confirm_dialog(self, request: ActionRequest, done: threading.Event, result: list[bool]) -> None:
-        target_line = f"\nTarget: {request.target}" if request.target else ""
-        ans = QMessageBox.question(
-            self.chat if self.chat.isVisible() else None,
-            f"ANKA Permission ({request.risk.value.upper()} risk)",
-            f"Allow ANKA to run '{request.action_name}'?\n\n{request.description}{target_line}",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        result[0] = ans == QMessageBox.StandardButton.Yes
-        done.set()
+    def _confirm_by_voice(self, request: ActionRequest) -> bool:
+        self._state_changed.emit(OrbState.LISTENING)
+        approved, reason = self._voice_perm.request_approval(request)
+        if not approved:
+            self._system_note.emit(reason)
+        return approved
 
     def handle_user_message(self, text: str) -> None:
         cleaned = text.strip()
@@ -466,26 +459,19 @@ class AnkaController(QObject):
                 if not ok:
                     self._stream_finished.emit(prep_msg)
                     return
-                self._pending_confirmation = {
-                    "type": "whatsapp_send",
-                    "recipient": recipient,
-                    "message": message,
-                }
-                prompt = f"I've typed '{message}' for {recipient}. Should I send it?"
-                self._generator.context.add_assistant_message(prompt)
-                self._stream_finished.emit(prompt)
-                return
-
-            if tool_name in ("send_email", "send_messenger"):
-                desc = (
-                    f"send email to {args.get('to', '')} with subject '{args.get('subject', '')}'"
-                    if tool_name == "send_email"
-                    else f"send Messenger reply to {args.get('recipient', '')}"
+                req = ActionRequest(
+                    action_name="send_whatsapp",
+                    description=f"Send WhatsApp message '{message}' to {recipient}",
+                    risk=RiskLevel.HIGH,
+                    target=f"To: {recipient} | Message: {message}",
                 )
-                self._pending_confirmation = {"type": "tool", "tool_name": tool_name, "args": args}
-                prompt = f"Ready to {desc}. Should I send it?"
-                self._generator.context.add_assistant_message(prompt)
-                self._stream_finished.emit(prompt)
+                if not self._permissions.authorize(req):
+                    cancel_whatsapp_draft()
+                    self._stream_finished.emit("WhatsApp message cancelled.")
+                    return
+                res = confirm_send_whatsapp()
+                self._generator.context.add_assistant_message(res)
+                self._stream_finished.emit(res)
                 return
 
             if tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
