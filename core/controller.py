@@ -14,7 +14,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QMessageBox
 
 from ai.generator import ResponseGenerator
-from ai.provider import AIProviderError, NvidiaProvider
+from ai.provider import AIProvider, AIProviderError, FallbackProvider, GroqProvider, NvidiaProvider
 from ai.tools import ToolRegistry
 from agents.proactive import ProactiveAgent
 from automation.intent_router import route_direct_command
@@ -121,11 +121,7 @@ class AnkaController(QObject):
         )
 
         api_key = CredentialStore.get_nvidia_api_key() or ""
-        provider = NvidiaProvider(
-            api_key=api_key,
-            base_url=cfg.ai.base_url,
-            model=cfg.ai.model,
-        )
+        provider = self._build_ai_provider()
         self._generator = ResponseGenerator(config_manager=self._cm, provider=provider)
         self._voice = VoicePipeline(config_manager=self._cm)
         self._voice.set_barge_in_callback(self._barge_in_triggered.emit)
@@ -254,12 +250,21 @@ class AnkaController(QObject):
         dlg.clear_history_requested.connect(self._generator.context.clear)
         dlg.exec()
 
+    def _build_ai_provider(self) -> AIProvider:
+        cfg = self._cm.config.ai
+        nvidia_key = CredentialStore.get_nvidia_api_key() or ""
+        primary = NvidiaProvider(api_key=nvidia_key, base_url=cfg.base_url, model=cfg.model)
+        groq_key = CredentialStore.get_groq_api_key() or ""
+        backup = (
+            GroqProvider(api_key=groq_key, base_url=cfg.backup_base_url, model=cfg.backup_model)
+            if (cfg.backup_enabled and groq_key)
+            else None
+        )
+        return FallbackProvider(primary=primary, backup=backup)
+
     def _reload_after_settings(self) -> None:
         cfg = self._cm.config
-        api_key = CredentialStore.get_nvidia_api_key() or ""
-        self._generator.set_provider(
-            NvidiaProvider(api_key=api_key, base_url=cfg.ai.base_url, model=cfg.ai.model)
-        )
+        self._generator.set_provider(self._build_ai_provider())
         self._voice.apply_config()
         self.orb.set_always_on_top(cfg.ui.always_on_top)
         self._mobile_server.stop()
