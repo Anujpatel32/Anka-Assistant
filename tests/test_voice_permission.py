@@ -14,23 +14,41 @@ from security.voice_permission import VoicePermissionVerifier, is_approved_phras
 def test_phrase_matching_english_hindi_hinglish() -> None:
     med = ActionRequest("organize_folder", "Organize Downloads", RiskLevel.MEDIUM, target="Downloads")
     assert is_approved_phrase("yes", med) is True
-    assert is_approved_phrase("haan kar do", med) is True
+    assert is_approved_phrase("Yes!", med) is True
+    assert is_approved_phrase("haan", med) is True
+    assert is_approved_phrase("kar do", med) is True
     assert is_approved_phrase("theek hai", med) is True
     assert is_approved_phrase("हाँ", med) is True
+    assert is_approved_phrase("ठीक है", med) is True
+    # Negations, extra words, and silence must be denied
+    assert is_approved_phrase("", med) is False
+    assert is_approved_phrase("   ", med) is False
+    assert is_approved_phrase("yes don't do it", med) is False
+    assert is_approved_phrase("yes please maybe", med) is False
     assert is_approved_phrase("no cancel", med) is False
-    assert is_approved_phrase("maybe later", med) is False
+    assert is_approved_phrase("nahi", med) is False
 
     high_del = ActionRequest("delete_path", "Delete file", RiskLevel.HIGH, target="notes.txt")
-    assert is_approved_phrase("yes", high_del) is False
     assert is_approved_phrase("confirm delete", high_del) is True
+    assert is_approved_phrase("कन्फर्म डिलीट", high_del) is True
+    assert is_approved_phrase("confirm hatao", high_del) is True
+    assert is_approved_phrase("yes", high_del) is False
+    assert is_approved_phrase("don't confirm delete", high_del) is False
+    assert is_approved_phrase("do not confirm delete", high_del) is False
+    assert is_approved_phrase("confirm delete please", high_del) is False
     assert is_approved_phrase("confirm send", high_del) is False
+    assert is_approved_phrase("", high_del) is False
 
     high_send = ActionRequest("send_email", "Send email", RiskLevel.HIGH, target="To: a@b.com")
     assert is_approved_phrase("confirm send", high_send) is True
+    assert is_approved_phrase("confirm bhejo", high_send) is True
+    assert is_approved_phrase("do not confirm send", high_send) is False
     assert is_approved_phrase("confirm delete", high_send) is False
 
     high_run = ActionRequest("run_powershell", "Run PowerShell command", RiskLevel.HIGH, target="Get-Date")
     assert is_approved_phrase("confirm run", high_run) is True
+    assert is_approved_phrase("confirm chalao", high_run) is True
+    assert is_approved_phrase("don't confirm run", high_run) is False
 
 
 def test_voice_permission_verifier_denials_and_ordering(tmp_path: Path) -> None:

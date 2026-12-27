@@ -12,16 +12,8 @@ from voice.pipeline import VoicePipeline
 
 logger = logging.getLogger("anka.security.voice_permission")
 
-_MEDIUM_YES_WORDS = {
+_EXACT_MEDIUM_PHRASES = {
     "yes",
-    "yeah",
-    "yep",
-    "confirm",
-    "approve",
-    "approved",
-    "ok",
-    "okay",
-    "sure",
     "haan",
     "haa",
     "han",
@@ -34,24 +26,6 @@ _MEDIUM_YES_WORDS = {
     "thik hai",
     "theek hai",
     "ठीक है",
-    "bhej do",
-    "चलाओ",
-}
-
-_NEGATIVE_WORDS = {
-    "no",
-    "nope",
-    "nah",
-    "cancel",
-    "stop",
-    "abort",
-    "deny",
-    "nahi",
-    "nahin",
-    "नहीं",
-    "mat",
-    "मत",
-    "rehne do",
 }
 
 
@@ -72,31 +46,30 @@ def required_action_keywords(request: ActionRequest) -> tuple[str, set[str]]:
     return "action", {"action", name.replace("_", " ")}
 
 
+def _clean_transcript(transcript: str) -> str:
+    """Normalize transcript while preserving Devanagari letters and vowel signs (matras)."""
+    cleaned = re.sub(r"[^\w\s\u0900-\u097F]", " ", transcript.strip().lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def is_approved_phrase(transcript: str, request: ActionRequest) -> bool:
-    """Validate whether transcript clearly approves the requested action."""
+    """Approve ONLY exact allowed phrases; deny negations, extra words, and silence."""
     if not transcript or not transcript.strip():
         return False
-    cleaned = re.sub(r"[^\w\s]", " ", transcript.strip().lower())
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    words = set(cleaned.split())
-
-    # Any explicit negative/cancel word immediately denies
-    if words & _NEGATIVE_WORDS or any(neg in cleaned for neg in ("karo mat", "mat karo", "rehne do")):
+    cleaned = _clean_transcript(transcript)
+    if not cleaned:
         return False
 
     if request.risk == RiskLevel.HIGH:
-        has_confirm = "confirm" in words or "konfirm" in words or "कन्फर्म" in words
-        if not has_confirm:
-            return False
         _label, action_kws = required_action_keywords(request)
-        return any(kw in cleaned for kw in action_kws)
+        allowed_high = {
+            f"{confirm_kw} {action_kw}"
+            for confirm_kw in ("confirm", "konfirm", "कन्फर्म")
+            for action_kw in action_kws
+        }
+        return cleaned in allowed_high
 
-    # MEDIUM risk: require clear affirmative in English, Hindi, or Hinglish
-    if cleaned in _MEDIUM_YES_WORDS:
-        return True
-    if words & {"yes", "yeah", "yep", "confirm", "approve", "approved", "haan", "haa", "han", "हाँ", "हां"}:
-        return True
-    return any(phrase in cleaned for phrase in ("kar do", "kardo", "कर दो", "theek hai", "thik hai", "ठीक है"))
+    return cleaned in _EXACT_MEDIUM_PHRASES
 
 
 class VoicePermissionVerifier:
