@@ -5,6 +5,8 @@ import os
 import shutil
 from pathlib import Path
 
+from security.permissions import RiskLevel
+
 
 def resolve_user_path(raw_path: str) -> Path:
     """Resolve common folder shortcuts (downloads, desktop, documents, home) or full paths."""
@@ -23,6 +25,22 @@ def resolve_user_path(raw_path: str) -> Path:
     if low in shortcuts:
         return shortcuts[low]
     return Path(cleaned).expanduser()
+
+
+# Types that open in a viewer. Anything else may run code, so it needs confirmation.
+_SAFE_OPEN_SUFFIXES = frozenset({
+    ".txt", ".md", ".log", ".csv", ".json", ".pdf", ".docx", ".xlsx", ".pptx",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
+    ".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mkv", ".avi", ".mov",
+})
+
+
+def open_file_risk(args: dict) -> RiskLevel:
+    raw = args.get("path") or args.get("file") or args.get("name") or ""
+    target = resolve_user_path(str(raw)).resolve()
+    if target.is_dir() or target.suffix.lower() in _SAFE_OPEN_SUFFIXES:
+        return RiskLevel.LOW
+    return RiskLevel.HIGH
 
 
 def list_directory(path: str = "downloads", limit: int = 40, **kwargs) -> list[str]:

@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
 import psutil
+
+from security.permissions import RiskLevel
 
 from config.settings import DATA_DIR
 
@@ -80,9 +83,8 @@ def _resolve_windows_executable(target: str) -> str | None:
     return None
 
 
-def open_application(name_or_path: str = "", **kwargs) -> str:
-    """Launch a Windows application by friendly name, executable, or URI."""
-    raw = (
+def _app_name(name_or_path: str = "", **kwargs) -> str:
+    return (
         name_or_path
         or kwargs.get("app_name")
         or kwargs.get("name")
@@ -91,6 +93,16 @@ def open_application(name_or_path: str = "", **kwargs) -> str:
         or kwargs.get("target")
         or next((str(v) for v in kwargs.values() if isinstance(v, str) and v.strip()), "")
     ).strip()
+
+
+def open_app_risk(args: dict) -> RiskLevel:
+    """Only built-in aliases open without asking."""
+    return RiskLevel.LOW if _app_name(**args).lower() in _APP_ALIASES else RiskLevel.MEDIUM
+
+
+def open_application(name_or_path: str = "", **kwargs) -> str:
+    """Launch a Windows application by friendly name, executable, or URI."""
+    raw = _app_name(name_or_path, **kwargs)
     if not raw:
         raise ValueError("Application name is required.")
     target = _APP_ALIASES.get(raw.lower(), raw)
@@ -138,13 +150,25 @@ def close_application(process_name: str = "", **kwargs) -> str:
 
 
 def launch_dev_environment(project_path: str, ide: str = "code") -> str:
-    """Open a project directory in VS Code or terminal."""
+    """Open a project directory in VS Code or a terminal. No other programs."""
     p = Path(project_path).expanduser().resolve()
-    if not p.exists():
-        raise FileNotFoundError(f"Project path does not exist: {p}")
-    cmd = "code" if ide.lower() in ("code", "vscode", "vs code") else ide
-    subprocess.Popen([cmd, str(p)], shell=True)  # noqa: S602
-    return f"Launched {cmd} in {p}."
+    if not p.is_dir():
+        raise FileNotFoundError(f"Project folder does not exist: {p}")
+    choice = ide.strip().lower()
+    if choice in ("code", "vscode", "vs code"):
+        # code is a .cmd file on Windows, so cmd.exe still parses the path.
+        if any(c in str(p) for c in "&|<>^%"):
+            raise ValueError("Folder path contains characters that are unsafe to launch.")
+        exe = shutil.which("code")
+        if not exe:
+            raise FileNotFoundError("VS Code was not found on PATH.")
+        subprocess.Popen([exe, str(p)])
+    elif choice in ("terminal", "cmd", "powershell"):
+        exe = "cmd.exe" if choice == "cmd" else "powershell.exe"
+        subprocess.Popen([exe], cwd=str(p), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    else:
+        raise ValueError(f"Unsupported IDE: {ide!r}")
+    return f"Launched {choice} in {p}."
 
 
 def list_windows() -> list[str]:
