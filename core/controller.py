@@ -79,6 +79,9 @@ class AnkaController(QObject):
     _proactive_alert = Signal(str)
     _mobile_command = Signal(str)
     _mobile_control = Signal(str)
+    _task_plan_started = Signal(str, list)
+    _task_step_updated = Signal(int, str)
+    _task_plan_finished = Signal(str)
 
     def __init__(self, config_manager: ConfigManager) -> None:
         super().__init__()
@@ -185,6 +188,9 @@ class AnkaController(QObject):
         self._proactive_alert.connect(self._on_proactive_alert)
         self._mobile_command.connect(self.handle_user_message)
         self._mobile_control.connect(self._on_mobile_control)
+        self._task_plan_started.connect(self.chat.show_task_plan)
+        self._task_step_updated.connect(self.chat.update_task_step)
+        self._task_plan_finished.connect(self.chat.finish_task_plan)
 
         # Orb signals
         self.orb.clicked.connect(self.toggle_chat)
@@ -198,6 +204,7 @@ class AnkaController(QObject):
         self.chat.message_submitted.connect(self.handle_user_message)
         self.chat.voice_requested.connect(self.start_listening)
         self.chat.interrupt_requested.connect(self.interrupt_all)
+        self.chat.stop_task_requested.connect(self.stop_active_task)
         self.chat.settings_requested.connect(self.open_settings)
         self.chat.clear_requested.connect(self._generator.context.clear)
 
@@ -611,6 +618,26 @@ class AnkaController(QObject):
         self.chat.append_system_note(msg)
         self.tray.showMessage("ANKA", msg)
         self._mobile_server.broadcast_message(msg)
+
+    def stop_active_task(self) -> None:
+        self._task_engine.cancel()
+        self.interrupt_all()
+        self._system_note.emit("Task stopped by user.")
+
+    def run_task_plan(self, plan: TaskPlan, step_args: list[dict] | None = None) -> None:
+        """Display all planned steps before execution, track progress, and allow Stop."""
+        self._task_plan_started.emit(plan.goal, [s.description for s in plan.steps])
+        self._state_changed.emit(OrbState.EXECUTING)
+
+        def _worker() -> None:
+            def _on_prog(step: PlanStep) -> None:
+                self._task_step_updated.emit(step.id - 1, step.status.value)
+
+            report = self._task_engine.execute_plan(plan, step_args=step_args, on_progress=_on_prog)
+            self._task_plan_finished.emit(report.status)
+            self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
+
+        threading.Thread(target=_worker, name="ANKA-TaskPlan", daemon=True).start()
 
     def _on_mobile_control(self, action: str) -> None:
         if action == "pause" and not self._voice.is_paused:
