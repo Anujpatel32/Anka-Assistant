@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ai.provider import AIProviderError, NvidiaProvider
+from ai.provider import AIProviderError, GroqProvider, NvidiaProvider
 from config.settings import ConfigManager
 from core.resources import get_resource_snapshot
 from integrations.gmail import (
@@ -198,11 +198,27 @@ class SettingsDialog(QDialog):
         self._ai_temp.setRange(0.0, 1.5)
         self._ai_temp.setSingleStep(0.1)
 
+        self._backup_enabled = QCheckBox("Enable Groq backup provider when NVIDIA fails or rate-limits")
+        self._backup_model = QComboBox()
+        self._backup_model.setEditable(True)
+        self._backup_model.addItems(["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"])
+        self._backup_key = QLineEdit()
+        self._backup_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._backup_key.setPlaceholderText("Groq API Key (stored in Windows Credential Manager)")
+        backup_key_row = QHBoxLayout()
+        backup_key_row.addWidget(self._backup_key, stretch=1)
+        self._btn_test_groq = QPushButton("Test Groq")
+        self._btn_test_groq.clicked.connect(self._test_groq_connection)
+        backup_key_row.addWidget(self._btn_test_groq)
+
         form.addRow("NVIDIA Base URL:", self._ai_base_url)
         form.addRow("Model:", model_row)
         form.addRow("NVIDIA API Key:", key_row)
         form.addRow("Default Response Length:", self._ai_length)
         form.addRow("Temperature:", self._ai_temp)
+        form.addRow("", self._backup_enabled)
+        form.addRow("Backup Model (Groq):", self._backup_model)
+        form.addRow("Groq API Key:", backup_key_row)
         return w
 
     def _build_voice_tab(self) -> QWidget:
@@ -485,6 +501,9 @@ class SettingsDialog(QDialog):
         self._ai_key.setText(existing_key)
         self._ai_length.setCurrentText(cfg.ai.response_length)
         self._ai_temp.setValue(cfg.ai.temperature)
+        self._backup_enabled.setChecked(cfg.ai.backup_enabled)
+        self._backup_model.setCurrentText(cfg.ai.backup_model)
+        self._backup_key.setText(CredentialStore.get_groq_api_key() or "")
 
         self._voice_enabled.setChecked(cfg.voice.enabled)
         self._voice_mode.setCurrentText(cfg.voice.listening_mode)
@@ -534,9 +553,24 @@ class SettingsDialog(QDialog):
 
         threading.Thread(target=_worker, name="ANKA-TestConn", daemon=True).start()
 
+    def _test_groq_connection(self) -> None:
+        key = self._backup_key.text().strip()
+        model = self._backup_model.currentText().strip()
+        self._btn_test_groq.setEnabled(False)
+        self._btn_test_groq.setText("Testing...")
+
+        def _worker() -> None:
+            provider = GroqProvider(api_key=key, model=model, timeout=20.0)
+            ok, msg = provider.test_connection()
+            self._test_finished.emit(ok, msg)
+
+        threading.Thread(target=_worker, name="ANKA-TestGroq", daemon=True).start()
+
     def _on_test_finished(self, ok: bool, msg: str) -> None:
         self._btn_test.setEnabled(True)
         self._btn_test.setText("Test Connection")
+        self._btn_test_groq.setEnabled(True)
+        self._btn_test_groq.setText("Test Groq")
         if ok:
             QMessageBox.information(self, "NVIDIA API", msg)
         else:
@@ -649,6 +683,7 @@ class SettingsDialog(QDialog):
 
     def _save(self) -> None:
         CredentialStore.set_nvidia_api_key(self._ai_key.text())
+        CredentialStore.set_groq_api_key(self._backup_key.text())
         self._cm.update("root", user_name=self._user_name.text().strip() or "User")
         self._cm.update(
             "ai",
@@ -656,6 +691,8 @@ class SettingsDialog(QDialog):
             model=self._ai_model.currentText().strip(),
             response_length=self._ai_length.currentText(),
             temperature=self._ai_temp.value(),
+            backup_enabled=self._backup_enabled.isChecked(),
+            backup_model=self._backup_model.currentText().strip(),
         )
         self._cm.update(
             "voice",
