@@ -41,6 +41,7 @@ from integrations.gmail import (
 )
 from memory.learner import MemoryManager
 from mobile.server import build_pairing_url, get_local_lan_ip
+from security.audit import ActionHistoryStore
 from security.credentials import CredentialStore
 from voice.pipeline import VoicePipeline
 
@@ -94,12 +95,14 @@ class SettingsDialog(QDialog):
         config_manager: ConfigManager,
         voice_pipeline: VoicePipeline | None = None,
         memory_manager: MemoryManager | None = None,
+        audit_store: ActionHistoryStore | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._cm = config_manager
         self._voice_pipeline = voice_pipeline
         self._memory_mgr = memory_manager
+        self._audit_store = audit_store
         self.setWindowTitle("ANKA Settings")
         self.setMinimumSize(540, 480)
         self._build_ui()
@@ -150,6 +153,7 @@ class SettingsDialog(QDialog):
         self._tabs.addTab(self._build_memory_tab(), "Memory & Privacy")
         self._tabs.addTab(self._build_integrations_tab(), "Integrations")
         self._tabs.addTab(self._build_health_tab(), "Health")
+        self._tabs.addTab(self._build_history_tab(), "History")
         self._tabs.addTab(self._build_resources_tab(), "Resources")
 
         btn_row = QHBoxLayout()
@@ -528,6 +532,45 @@ class SettingsDialog(QDialog):
             text, style = _fmt(item)
             lbl.setText(text)
             lbl.setStyleSheet(style)
+
+    def _build_history_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        self._history_list = QListWidget()
+        layout.addWidget(self._history_list)
+
+        row = QHBoxLayout()
+        btn_refresh = QPushButton("Refresh")
+        btn_refresh.clicked.connect(self._refresh_action_history)
+        btn_clear = QPushButton("Clear History")
+        btn_clear.clicked.connect(self._clear_action_history)
+        row.addWidget(btn_refresh)
+        row.addWidget(btn_clear)
+        layout.addLayout(row)
+
+        self._refresh_action_history()
+        return w
+
+    def _refresh_action_history(self) -> None:
+        self._history_list.clear()
+        if self._audit_store is None:
+            self._history_list.addItem("Action history unavailable.")
+            return
+        entries = self._audit_store.list_recent(limit=50)
+        if not entries:
+            self._history_list.addItem("No actions recorded yet.")
+            return
+        for e in entries:
+            verdict = "Approved" if e.approved else "Denied"
+            line = f"[{e.timestamp}] [{e.origin}] {e.action_name} ({e.risk}) -> {verdict}"
+            if e.summary:
+                line += f" | {e.summary}"
+            self._history_list.addItem(QListWidgetItem(line))
+
+    def _clear_action_history(self) -> None:
+        if self._audit_store is not None:
+            self._audit_store.clear()
+        self._refresh_action_history()
 
     def _build_resources_tab(self) -> QWidget:
         w = QWidget()

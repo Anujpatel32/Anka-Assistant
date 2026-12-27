@@ -17,6 +17,7 @@ class ToolDefinition:
     # Optional: raise or lower the risk based on the arguments of one call.
     risk_for: Callable[[dict[str, Any]], RiskLevel] | None = None
     risk_evaluator: Callable[[dict[str, Any]], RiskLevel] | None = None
+    allow_remote: bool = True
 
 
 class ToolRegistry:
@@ -46,6 +47,7 @@ class ToolRegistry:
             risk=evaluator(kwargs) if evaluator else tool.risk,
             target=target,
             origin=origin if origin == "local" else "remote",
+            allow_remote=tool.allow_remote,
         )
         if not self._permissions.authorize(req):
             raise PermissionError(f"Action '{tool.name}' was not authorized.")
