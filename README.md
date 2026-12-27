@@ -34,3 +34,7 @@ python main.py
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE) — Copyright (c) 2026 Anuj Patel.

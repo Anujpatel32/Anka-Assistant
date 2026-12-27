@@ -8,7 +8,7 @@ from security.permissions import RiskLevel
 
 def register_phase3_tools(registry: ToolRegistry) -> None:
     tools = [
-        ToolDefinition("open_app", "Open a Windows application (e.g. notepad, calculator, vscode, chrome)", RiskLevel.LOW, windows_control.open_application),
+        ToolDefinition("open_app", "Open a Windows application (e.g. notepad, calculator, vscode, chrome)", RiskLevel.LOW, windows_control.open_application, windows_control.open_app_risk),
         ToolDefinition("close_app", "Close a running application by process name", RiskLevel.MEDIUM, windows_control.close_application),
         ToolDefinition("launch_dev_env", "Open a project folder in VS Code or terminal", RiskLevel.LOW, windows_control.launch_dev_environment),
         ToolDefinition("list_windows", "List currently open visible window titles", RiskLevel.LOW, windows_control.list_windows),
@@ -21,7 +21,7 @@ def register_phase3_tools(registry: ToolRegistry) -> None:
         ToolDefinition("mouse_scroll", "Scroll the mouse wheel up or down", RiskLevel.LOW, windows_control.mouse_scroll),
         ToolDefinition("take_screenshot", "Capture a screenshot of the primary screen", RiskLevel.LOW, windows_control.take_screenshot),
         ToolDefinition("list_directory", "List files and folders in a directory (e.g. downloads, desktop, or full path)", RiskLevel.LOW, file_manager.list_directory),
-        ToolDefinition("open_file", "Open a file or folder with its default Windows application", RiskLevel.LOW, file_manager.open_file),
+        ToolDefinition("open_file", "Open a file or folder with its default Windows application", RiskLevel.LOW, file_manager.open_file, file_manager.open_file_risk),
         ToolDefinition("create_folder", "Create a new folder", RiskLevel.MEDIUM, file_manager.create_folder),
         ToolDefinition("move_path", "Move or rename a file or folder", RiskLevel.MEDIUM, file_manager.move_path),
         ToolDefinition("delete_path", "Permanently delete a file or folder", RiskLevel.HIGH, file_manager.delete_path),

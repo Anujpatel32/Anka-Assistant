@@ -8,7 +8,7 @@ from logging.handlers import RotatingFileHandler
 from config.settings import LOGS_DIR
 
 _SECRET_PATTERN = re.compile(
-    r"(nvapi-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+|ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|"
+    r"(nvapi-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+|ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|"
     r'"(?:access_token|refresh_token|client_secret)"\s*:\s*"[^"]+")'
 )
 
