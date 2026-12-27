@@ -109,7 +109,7 @@ def test_one_approval_covers_one_action_only() -> None:
         return calls["n"] == 1
 
     pm = PermissionManager(confirm_callback=_confirm)
-    req = ActionRequest("delete_path", "Delete file", RiskLevel.HIGH, target="a.txt")
+    req = ActionRequest("delete_path", "Delete file", RiskLevel.HIGH, target="a.txt", origin="local")
     assert pm.authorize(req) is True
     assert pm.authorize(req) is False
     assert calls["n"] == 2

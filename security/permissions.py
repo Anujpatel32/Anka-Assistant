@@ -21,6 +21,7 @@ class ActionRequest:
     description: str
     risk: RiskLevel
     target: str = ""
+    origin: str = "remote"
 
 
 class PermissionManager:
@@ -37,14 +38,24 @@ class PermissionManager:
         self._trusted_medium_actions.add(action_name)
 
     def authorize(self, request: ActionRequest) -> bool:
+        origin = request.origin if request.origin == "local" else "remote"
         logger.info(
-            "Permission check: action=%s risk=%s target=%s",
+            "Permission check: action=%s risk=%s origin=%s target=%s",
             request.action_name,
             request.risk.value,
+            origin,
             request.target,
         )
         if request.risk == RiskLevel.LOW:
             return True
+        if origin != "local":
+            logger.warning(
+                "Denied remote %s action (origin=%s): %s",
+                request.risk.value,
+                request.origin,
+                request.action_name,
+            )
+            return False
         if request.risk == RiskLevel.MEDIUM and request.action_name in self._trusted_medium_actions:
             return True
         if self._confirm_callback is None:
