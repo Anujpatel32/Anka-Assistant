@@ -270,10 +270,17 @@ fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTo
     val messages = remember { mutableStateListOf<ChatLine>() }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var pcControlMode by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Text("Phone Chat (Isolated)", style = MaterialTheme.typography.titleMedium)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                if (pcControlMode) "Mode: PC Control" else "Phone Chat (Isolated)",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Switch(checked = pcControlMode, onCheckedChange = { pcControlMode = it })
+        }
         Spacer(Modifier.height(8.dp))
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
             items(messages) { item ->
@@ -284,7 +291,9 @@ fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTo
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text("Chat with ANKA (use keyboard mic)...") },
+                placeholder = {
+                    Text(if (pcControlMode) "Command PC (use keyboard mic)..." else "Chat with ANKA (use keyboard mic)...")
+                },
                 modifier = Modifier.weight(1f),
             )
             Button(
@@ -295,8 +304,12 @@ fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTo
                     messages.add(ChatLine("You", text))
                     busy = true
                     scope.launch {
-                        api.sendChat(device, store, text)
-                            .onSuccess { messages.add(ChatLine("ANKA", it)) }
+                        val res = if (pcControlMode) {
+                            api.sendCommand(device, store, text)
+                        } else {
+                            api.sendChat(device, store, text)
+                        }
+                        res.onSuccess { messages.add(ChatLine("ANKA", it)) }
                             .onFailure { messages.add(ChatLine("Error", it.message ?: "Request failed")) }
                         busy = false
                     }
