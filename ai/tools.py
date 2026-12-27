@@ -14,6 +14,8 @@ class ToolDefinition:
     description: str
     risk: RiskLevel
     handler: Callable[..., Any]
+    # Optional: raise or lower the risk based on the arguments of one call.
+    risk_for: Callable[[dict[str, Any]], RiskLevel] | None = None
 
 
 class ToolRegistry:
@@ -39,7 +41,7 @@ class ToolRegistry:
         req = ActionRequest(
             action_name=tool.name,
             description=tool.description,
-            risk=tool.risk,
+            risk=tool.risk_for(kwargs) if tool.risk_for else tool.risk,
             target=target,
         )
         if not self._permissions.authorize(req):
