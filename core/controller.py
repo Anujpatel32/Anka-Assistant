@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QMessageBox
 
 from ai.generator import ResponseGenerator
 from ai.provider import AIProvider, AIProviderError, FallbackProvider, GroqProvider, NvidiaProvider
-from ai.tools import ToolRegistry
+from ai.tools import ToolDefinition, ToolRegistry
 from agents.proactive import ProactiveAgent
 from automation.intent_router import route_direct_command
 from automation.registry import register_phase3_tools
@@ -37,6 +37,7 @@ from interface.chat_panel import ChatPanel
 from interface.orb_widget import RedOrbWidget
 from interface.settings_dialog import SettingsDialog
 from interface.tray import AnkaSystemTray
+from security.audit import ActionHistoryStore
 from security.credentials import CredentialStore
 from security.permissions import ActionRequest, PermissionManager, RiskLevel
 from security.voice_permission import VoicePermissionVerifier
@@ -98,7 +99,11 @@ class AnkaController(QObject):
             voice_pipeline=self._voice,
             on_status=self._system_note.emit,
         )
-        self._permissions = PermissionManager(confirm_callback=self._confirm_by_voice)
+        self._audit = ActionHistoryStore()
+        self._permissions = PermissionManager(
+            confirm_callback=self._confirm_by_voice,
+            audit_store=self._audit,
+        )
         self._tools = ToolRegistry(self._permissions)
         register_phase3_tools(self._tools)
         register_phase6_tools(self._tools)
@@ -107,6 +112,27 @@ class AnkaController(QObject):
         self._productivity = ProductivityStore()
         self._task_engine = TaskEngine(self._tools)
         register_phase7_tools(self._tools, self._productivity, self._task_engine)
+
+        def _view_action_history(limit: int = 20) -> str:
+            entries = self._audit.list_recent(limit=int(limit))
+            if not entries:
+                return "No action history recorded yet."
+            return "\n".join(
+                f"[{e.timestamp}] [{e.origin}] {e.action_name} ({e.risk}) -> "
+                f"{'Approved' if e.approved else 'Denied'}"
+                + (f" | {e.summary}" if e.summary else "")
+                for e in entries
+            )
+
+        self._tools.register(
+            ToolDefinition(
+                "view_action_history",
+                "View recent actions, timestamps, device origin, and approval status",
+                RiskLevel.LOW,
+                _view_action_history,
+                allow_remote=False,
+            )
+        )
         self._proactive = ProactiveAgent(
             self._cm,
             self._productivity,
@@ -260,6 +286,7 @@ class AnkaController(QObject):
             self._cm,
             voice_pipeline=self._voice,
             memory_manager=self._memory_mgr,
+            audit_store=self._audit,
             parent=self.chat if self.chat.isVisible() else None,
         )
         dlg.settings_saved.connect(self._reload_after_settings)
