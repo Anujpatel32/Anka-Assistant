@@ -22,7 +22,7 @@ def test_close_window_requires_confirmation_while_minimize_does_not(monkeypatch)
 
     # Close window is HIGH risk -> blocked when confirmation denies
     try:
-        reg.execute("manage_window", title_query="Chrome", action="close")
+        reg.execute("manage_window", title_query="Chrome", action="close", origin="local")
         assert False, "Expected PermissionError"
     except PermissionError:
         assert len(seen) == 1
@@ -43,7 +43,7 @@ def test_close_all_tabs_requires_confirmation_while_new_tab_does_not() -> None:
 
     # close_all_tabs is HIGH risk -> blocked when confirmation denies
     try:
-        reg.execute("browser_tab_action", action="close_all_tabs")
+        reg.execute("browser_tab_action", action="close_all_tabs", origin="local")
         assert False, "Expected PermissionError"
     except PermissionError:
         assert len(seen) == 1

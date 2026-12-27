@@ -61,6 +61,46 @@ def test_task_engine_stop_cancels_remaining_steps(tmp_path: Path) -> None:
             PlanStep(id=2, description="Second", tool_name="s2"),
         ],
     )
-    report = engine.execute_plan(plan)
+    report = engine.execute_plan(plan, origin="local")
     assert report.status == "cancelled"
     assert report.completed_steps == 1
+
+
+def test_task_plan_enforces_permission_check_on_every_step(tmp_path: Path) -> None:
+    seen_actions: list[str] = []
+
+    def _confirm(req):
+        seen_actions.append(req.action_name)
+        return False  # Deny sensitive step
+
+    reg = ToolRegistry(PermissionManager(confirm_callback=_confirm))
+    reg.register(ToolDefinition("inspect", "Inspect", RiskLevel.LOW, lambda: "found 3 files"))
+    reg.register(ToolDefinition("wipe", "Delete", RiskLevel.HIGH, lambda: "deleted"))
+
+    engine = TaskEngine(reg, db_path=tmp_path / "tasks.db")
+    plan = TaskPlan(
+        goal="Inspect then delete",
+        steps=[
+            PlanStep(id=1, description="Inspect folder", tool_name="inspect"),
+            PlanStep(id=2, description="Delete file", tool_name="wipe"),
+        ],
+    )
+    report = engine.execute_plan(plan, origin="local")
+    assert report.status == "cancelled"
+    assert report.completed_steps == 1
+    assert seen_actions == ["wipe"]
+
+
+def test_task_plan_regex_parses_multi_step_response() -> None:
+    from core.controller import _TASK_PLAN_RE, _parse_tool_json
+
+    reply = (
+        '[[TASK_PLAN]]{"goal": "Check files", '
+        '"steps": [{"description": "List downloads", "tool": "list_directory", "args": {"path": "downloads"}}, '
+        '{"description": "Organize", "tool": "organize_folder", "args": {"path": "downloads"}}]}[[/TASK_PLAN]]'
+    )
+    m = _TASK_PLAN_RE.search(reply)
+    assert m is not None
+    parsed = _parse_tool_json(m.group(1))
+    assert parsed["goal"] == "Check files"
+    assert len(parsed["steps"]) == 2
