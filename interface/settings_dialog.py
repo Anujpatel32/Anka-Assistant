@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from ai.provider import AIProviderError, GroqProvider, NvidiaProvider
 from config.settings import ConfigManager
+from core.health import HealthReport, run_health_check
 from core.resources import get_resource_snapshot
 from integrations.gmail import (
     GMAIL_CREDENTIALS_FILE,
@@ -86,6 +87,7 @@ class SettingsDialog(QDialog):
     _models_loaded = Signal(list, str)
     _enroll_status = Signal(str, bool)
     _gmail_auth_finished = Signal(bool, str)
+    _health_finished = Signal(object)
 
     def __init__(
         self,
@@ -106,6 +108,7 @@ class SettingsDialog(QDialog):
         self._models_loaded.connect(self._on_models_loaded)
         self._enroll_status.connect(self._on_enroll_status)
         self._gmail_auth_finished.connect(self._on_gmail_auth_finished)
+        self._health_finished.connect(self._on_health_finished)
 
         self._res_timer = QTimer(self)
         self._res_timer.setInterval(2000)
@@ -146,6 +149,7 @@ class SettingsDialog(QDialog):
         self._tabs.addTab(self._build_startup_tab(), "Startup & UI")
         self._tabs.addTab(self._build_memory_tab(), "Memory & Privacy")
         self._tabs.addTab(self._build_integrations_tab(), "Integrations")
+        self._tabs.addTab(self._build_health_tab(), "Health")
         self._tabs.addTab(self._build_resources_tab(), "Resources")
 
         btn_row = QHBoxLayout()
@@ -471,6 +475,59 @@ class SettingsDialog(QDialog):
     def _regen_mobile_token(self) -> None:
         self._mobile_token.setText(CredentialStore.regenerate_mobile_token())
         self._refresh_mobile_qr()
+
+    def _build_health_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        form = QFormLayout()
+        self._lbl_health_mic = QLabel("-")
+        self._lbl_health_ai = QLabel("-")
+        self._lbl_health_gmail = QLabel("-")
+        self._lbl_health_phone = QLabel("-")
+        for lbl in (self._lbl_health_mic, self._lbl_health_ai, self._lbl_health_gmail, self._lbl_health_phone):
+            lbl.setWordWrap(True)
+
+        form.addRow("Microphone:", self._lbl_health_mic)
+        form.addRow("AI Provider:", self._lbl_health_ai)
+        form.addRow("Gmail:", self._lbl_health_gmail)
+        form.addRow("Phone Link:", self._lbl_health_phone)
+        layout.addLayout(form)
+
+        self._btn_health_check = QPushButton("Run Health Check")
+        self._btn_health_check.clicked.connect(self._run_health_check_async)
+        layout.addWidget(self._btn_health_check)
+        layout.addStretch()
+
+        self._on_health_finished(run_health_check(self._cm, probe_network=False, probe_local=False))
+        return w
+
+    def _run_health_check_async(self) -> None:
+        self._btn_health_check.setEnabled(False)
+        self._btn_health_check.setText("Checking...")
+
+        def _worker() -> None:
+            report = run_health_check(self._cm, probe_network=True, probe_local=True)
+            self._health_finished.emit(report)
+
+        threading.Thread(target=_worker, name="ANKA-HealthCheck", daemon=True).start()
+
+    def _on_health_finished(self, report: HealthReport) -> None:
+        self._btn_health_check.setEnabled(True)
+        self._btn_health_check.setText("Run Health Check")
+
+        def _fmt(item) -> tuple[str, str]:
+            color = "#34d058" if item.ok else "#f85149"
+            return f"{item.status} — {item.detail}", f"color: {color};"
+
+        for lbl, item in (
+            (self._lbl_health_mic, report.microphone),
+            (self._lbl_health_ai, report.ai_provider),
+            (self._lbl_health_gmail, report.gmail),
+            (self._lbl_health_phone, report.phone_link),
+        ):
+            text, style = _fmt(item)
+            lbl.setText(text)
+            lbl.setStyleSheet(style)
 
     def _build_resources_tab(self) -> QWidget:
         w = QWidget()
