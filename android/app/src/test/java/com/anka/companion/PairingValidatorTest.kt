@@ -18,15 +18,14 @@ class PairingValidatorTest {
     }
 
     @Test
-    fun parsesValidQrAndRejectsInvalidQr() {
-        val parsed = PairingValidator.parsePairingQr("https://anka.ts.net/?token=tok123&phone_id=phone_abc")
+    fun parsesValidQrWithCodeOnlyAndRejectsInvalidQr() {
+        val parsed = PairingValidator.parsePairingQr("https://anka.ts.net/?code=123456-abcd")
         assertNotNull(parsed)
         assertEquals("https://anka.ts.net", parsed!!.baseUrl)
-        assertEquals("tok123", parsed.token)
-        assertEquals("phone_abc", parsed.phoneId)
+        assertEquals("123456-abcd", parsed.code)
 
-        assertNull(PairingValidator.parsePairingQr("http://anka.ts.net/?token=tok123"))
-        assertNull(PairingValidator.parsePairingQr("https://abc.trycloudflare.com/?token=tok123"))
-        assertNull(PairingValidator.parsePairingQr("https://anka.ts.net/"))
+        assertNull(PairingValidator.parsePairingQr("http://anka.ts.net/?code=123456"))
+        assertNull(PairingValidator.parsePairingQr("https://abc.trycloudflare.com/?code=123456"))
+        assertNull(PairingValidator.parsePairingQr("https://anka.ts.net/?token=legacy"))
     }
 }

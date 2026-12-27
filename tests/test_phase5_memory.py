@@ -66,7 +66,7 @@ def test_memory_tools_enforce_permissions(tmp_path: Path) -> None:
     register_memory_tools(reg, mm)
 
     # Search is LOW risk
-    assert "No matching" in reg.execute("search_memory", query="anything")
+    assert "No matching" in reg.execute("search_memory", origin="local", query="anything")
 
     # Save is MEDIUM risk -> denied when confirm_callback returns False
     try:

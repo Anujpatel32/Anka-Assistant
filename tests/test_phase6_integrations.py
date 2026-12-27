@@ -76,7 +76,7 @@ def test_phase6_tools_enforce_high_risk_confirmation() -> None:
     register_phase6_tools(reg)
 
     # Low risk draft works without prompt
-    draft = reg.execute("draft_whatsapp", recipient="Sam", message="Hi")
+    draft = reg.execute("draft_whatsapp", origin="local", recipient="Sam", message="Hi")
     assert "Sam" in draft
 
     # High risk sends are blocked when confirmation returns False

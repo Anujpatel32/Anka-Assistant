@@ -65,11 +65,11 @@ def register_phase7_tools(
         folders = config_manager.config.privacy.document_folders if config_manager else []
         return search_chosen_documents(q, allowed_folders=folders)
 
-    registry.register(ToolDefinition("add_task", "Add a task to your personal to-do list (title, priority)", RiskLevel.LOW, _add_todo))
-    registry.register(ToolDefinition("list_tasks", "List pending tasks on your to-do list", RiskLevel.LOW, _list_todos))
-    registry.register(ToolDefinition("complete_task", "Mark a task as completed by ID (todo_id)", RiskLevel.LOW, _complete_todo))
-    registry.register(ToolDefinition("add_reminder", "Set a reminder (message, due_at in ISO format YYYY-MM-DDTHH:MM:SS)", RiskLevel.LOW, _add_reminder))
-    registry.register(ToolDefinition("list_reminders", "List upcoming reminders", RiskLevel.LOW, _list_reminders))
+    registry.register(ToolDefinition("add_task", "Add a task to your personal to-do list (title, priority)", RiskLevel.LOW, _add_todo, allow_remote=True))
+    registry.register(ToolDefinition("list_tasks", "List pending tasks on your to-do list", RiskLevel.LOW, _list_todos, allow_remote=True))
+    registry.register(ToolDefinition("complete_task", "Mark a task as completed by ID (todo_id)", RiskLevel.LOW, _complete_todo, allow_remote=True))
+    registry.register(ToolDefinition("add_reminder", "Set a reminder (message, due_at in ISO format YYYY-MM-DDTHH:MM:SS)", RiskLevel.LOW, _add_reminder, allow_remote=True))
+    registry.register(ToolDefinition("list_reminders", "List upcoming reminders", RiskLevel.LOW, _list_reminders, allow_remote=True))
     registry.register(ToolDefinition("organize_folder", "Categorize and move loose files in a folder (e.g. downloads) — asks confirmation", RiskLevel.MEDIUM, organize_folder))
     registry.register(ToolDefinition("read_document", "Read text from a local document or PDF file (path)", RiskLevel.LOW, read_document))
     registry.register(ToolDefinition("task_history", "View recent autonomous task execution history", RiskLevel.LOW, _task_history))

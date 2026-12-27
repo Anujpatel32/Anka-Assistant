@@ -55,7 +55,7 @@ def test_phase3_tool_registry_enforces_permissions(tmp_path: Path) -> None:
     # Low risk works without prompt
     f = tmp_path / "a.txt"
     f.write_text("hi", encoding="utf-8")
-    entries = reg.execute("list_directory", target=str(tmp_path), path=str(tmp_path))
+    entries = reg.execute("list_directory", target=str(tmp_path), origin="local", path=str(tmp_path))
     assert any("a.txt" in e for e in entries)
 
     # High risk is blocked when confirmation returns False

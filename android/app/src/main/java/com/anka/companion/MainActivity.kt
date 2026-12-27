@@ -9,7 +9,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,8 +21,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -31,6 +33,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.launch
 
@@ -60,51 +64,95 @@ class MainActivity : ComponentActivity() {
                 ),
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    var paired by remember { mutableStateOf(tokenStore.load()) }
+                    var device by remember { mutableStateOf(tokenStore.loadDevice()) }
                     var statusMsg by remember { mutableStateOf("") }
+                    val scope = rememberCoroutineScope()
 
-                    if (paired == null) {
+                    if (device == null || !device!!.approved) {
                         PairingScreen(
+                            pendingDevice = device,
                             statusMsg = statusMsg,
                             onScanQr = {
                                 val scanner = GmsBarcodeScanning.getClient(this)
                                 scanner.startScan()
                                     .addOnSuccessListener { barcode ->
-                                        val parsed = PairingValidator.parsePairingQr(barcode.rawValue.orEmpty())
-                                        if (parsed != null) {
-                                            tokenStore.save(parsed)
-                                            paired = parsed
-                                            statusMsg = ""
+                                        val invite = PairingValidator.parsePairingQr(barcode.rawValue.orEmpty())
+                                        if (invite == null) {
+                                            statusMsg = "Invalid QR: must be HTTPS Tailscale URL with a one-time code."
                                         } else {
-                                            statusMsg = "Invalid QR: must be an HTTPS Tailscale URL with a token."
+                                            scope.launch {
+                                                api.requestPair(invite)
+                                                    .onSuccess { paired ->
+                                                        tokenStore.saveDevice(paired)
+                                                        device = paired
+                                                        statusMsg = ""
+                                                    }
+                                                    .onFailure { statusMsg = it.message ?: "Pairing failed" }
+                                            }
                                         }
                                     }
-                                    .addOnFailureListener { e ->
-                                        statusMsg = "Scanner error: ${e.message}"
-                                    }
+                                    .addOnFailureListener { e -> statusMsg = "Scanner error: ${e.message}" }
                             },
-                            onPairManual = { url, tok ->
-                                if (!PairingValidator.isTailscaleHttpsUrl(url)) {
+                            onPairManual = { url, code ->
+                                val cleanUrl = url.trim().trimEnd('/')
+                                if (!PairingValidator.isTailscaleHttpsUrl(cleanUrl)) {
                                     statusMsg = "URL must be HTTPS over Tailscale (e.g. https://pc.tailnet.ts.net)."
-                                } else if (tok.isBlank()) {
-                                    statusMsg = "Pairing token is required."
+                                } else if (code.isBlank()) {
+                                    statusMsg = "One-time pairing code is required."
                                 } else {
-                                    val cfg = PairingConfig(url.trim().trimEnd('/'), tok.trim())
-                                    tokenStore.save(cfg)
-                                    paired = cfg
-                                    statusMsg = ""
+                                    scope.launch {
+                                        api.requestPair(QrPairingInvite(cleanUrl, code.trim()))
+                                            .onSuccess { paired ->
+                                                tokenStore.saveDevice(paired)
+                                                device = paired
+                                                statusMsg = ""
+                                            }
+                                            .onFailure { statusMsg = it.message ?: "Pairing failed" }
+                                    }
                                 }
+                            },
+                            onCheckApproved = {
+                                val cur = device ?: return@PairingScreen
+                                scope.launch {
+                                    api.checkPairStatus(cur)
+                                        .onSuccess { approved ->
+                                            if (approved) {
+                                                val updated = cur.copy(approved = true)
+                                                tokenStore.saveDevice(updated)
+                                                device = updated
+                                                statusMsg = ""
+                                            } else {
+                                                statusMsg = "Still waiting for approval on PC."
+                                            }
+                                        }
+                                        .onFailure {
+                                            tokenStore.clear()
+                                            device = null
+                                            statusMsg = it.message ?: "Pairing removed."
+                                        }
+                                }
+                            },
+                            onCancelPending = {
+                                tokenStore.clear()
+                                KeystoreAuth.deleteKey()
+                                device = null
+                                statusMsg = ""
                             },
                         )
                     } else {
-                        ChatScreen(
-                            config = paired!!,
+                        MainTabsScreen(
+                            device = device!!,
                             api = api,
                             tokenStore = tokenStore,
                             onUnpair = {
-                                stopService(Intent(this, AnkaNotificationService::class.java))
-                                tokenStore.clear()
-                                paired = null
+                                val cur = device!!
+                                scope.launch {
+                                    api.unpairOnServer(cur, tokenStore)
+                                    stopService(Intent(this@MainActivity, AnkaNotificationService::class.java))
+                                    tokenStore.clear()
+                                    KeystoreAuth.deleteKey()
+                                    device = null
+                                }
                             },
                         )
                     }
@@ -116,12 +164,15 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun PairingScreen(
+    pendingDevice: PairedDeviceConfig?,
     statusMsg: String,
     onScanQr: () -> Unit,
     onPairManual: (String, String) -> Unit,
+    onCheckApproved: () -> Unit,
+    onCancelPending: () -> Unit,
 ) {
     var urlText by remember { mutableStateOf("") }
-    var tokenText by remember { mutableStateOf("") }
+    var codeText by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(20.dp),
@@ -129,32 +180,49 @@ fun PairingScreen(
     ) {
         Text("Pair ANKA Companion", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(12.dp))
-        Button(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
-            Text("Scan QR (Google Code Scanner)")
+
+        if (pendingDevice != null && !pendingDevice.approved) {
+            Text("Waiting for PC Approval", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Text("Confirm this 6-digit number on your PC:", style = MaterialTheme.typography.bodyMedium)
+            Text(pendingDevice.verificationCode, style = MaterialTheme.typography.displaySmall, color = Color(0xFFFF525E))
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onCheckApproved, modifier = Modifier.fillMaxWidth()) {
+                Text("Check Approval Status")
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = onCancelPending, modifier = Modifier.fillMaxWidth()) {
+                Text("Cancel Pairing")
+            }
+        } else {
+            Button(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
+                Text("Scan QR (Google Code Scanner)")
+            }
+            Spacer(Modifier.height(16.dp))
+            OutlinedTextField(
+                value = urlText,
+                onValueChange = { urlText = it },
+                label = { Text("Tailscale HTTPS URL (https://...ts.net)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = codeText,
+                onValueChange = { codeText = it },
+                label = { Text("One-Time Pairing Code") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = { onPairManual(urlText, codeText) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Request Pairing")
+            }
         }
-        Spacer(Modifier.height(16.dp))
-        OutlinedTextField(
-            value = urlText,
-            onValueChange = { urlText = it },
-            label = { Text("Tailscale HTTPS URL (https://...ts.net)") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = tokenText,
-            onValueChange = { tokenText = it },
-            label = { Text("Phone Pairing Token") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(
-            onClick = { onPairManual(urlText, tokenText) },
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text("Connect with Pasted Token")
-        }
+
         if (statusMsg.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
             Text(statusMsg, color = Color(0xFFFF6B6B))
@@ -163,108 +231,49 @@ fun PairingScreen(
 }
 
 @Composable
-fun ChatScreen(
-    config: PairingConfig,
+fun MainTabsScreen(
+    device: PairedDeviceConfig,
     api: AnkaApiClient,
     tokenStore: SecureTokenStore,
     onUnpair: () -> Unit,
 ) {
-    val context = LocalContext.current
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val tabs = listOf("Chat", "Tasks", "Volume", "Status")
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                tabs.forEachIndexed { idx, title ->
+                    NavigationBarItem(
+                        selected = selectedTab == idx,
+                        onClick = { selectedTab = idx },
+                        icon = { Text(title.take(1)) },
+                        label = { Text(title) },
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(14.dp)) {
+            when (selectedTab) {
+                0 -> PhoneChatTab(device, api, tokenStore)
+                1 -> TasksRemindersTab(device, api, tokenStore)
+                2 -> VolumeTab(device, api, tokenStore)
+                else -> StatusTab(device, api, tokenStore, onUnpair)
+            }
+        }
+    }
+}
+
+@Composable
+fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTokenStore) {
     val messages = remember { mutableStateListOf<ChatLine>() }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var pcMode by remember { mutableStateOf(false) }
-    var alertsEnabled by remember { mutableStateOf(tokenStore.isAlertsEnabled()) }
-    var statusLabel by remember { mutableStateOf("Status: Checking...") }
-    var allowedControls by remember { mutableStateOf(listOf("pause", "resume", "stop")) }
     val scope = rememberCoroutineScope()
 
-    val notifPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            alertsEnabled = true
-            tokenStore.setAlertsEnabled(true)
-            ContextCompat.startForegroundService(context, Intent(context, AnkaNotificationService::class.java))
-        } else {
-            alertsEnabled = false
-            tokenStore.setAlertsEnabled(false)
-        }
-    }
-
-    suspend fun refreshStatusAndMissedAlerts() {
-        api.fetchSystemStatus(config)
-            .onSuccess { st ->
-                statusLabel = "PC: ${st.status} (${st.state})"
-                if (st.allowlistedControls.isNotEmpty()) allowedControls = st.allowlistedControls
-            }
-            .onFailure { statusLabel = "PC: Offline / Unauthorized" }
-
-        val sinceId = tokenStore.getLastAlertId()
-        api.fetchMissedAlerts(config, sinceId).onSuccess { (missed, latestId) ->
-            missed.forEach { a -> messages.add(ChatLine("Alert", a.message)) }
-            if (latestId > sinceId) tokenStore.setLastAlertId(latestId)
-        }
-    }
-
-    LaunchedEffect(config.baseUrl, config.token) {
-        refreshStatusAndMissedAlerts()
-    }
-
-    Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(statusLabel, style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = { scope.launch { refreshStatusAndMissedAlerts() } }) { Text("Refresh") }
-                OutlinedButton(onClick = onUnpair) { Text("Unpair") }
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            allowedControls.forEach { act ->
-                OutlinedButton(
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        scope.launch {
-                            api.sendControl(config, act)
-                                .onSuccess { messages.add(ChatLine("Control", it)); refreshStatusAndMissedAlerts() }
-                                .onFailure { messages.add(ChatLine("Error", it.message ?: "Control failed")) }
-                        }
-                    },
-                ) {
-                    Text(act.replaceFirstChar { it.uppercase() })
-                }
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(if (pcMode) "Mode: PC Command (Low-risk only)" else "Mode: Mobile Chat")
-            Switch(checked = pcMode, onCheckedChange = { pcMode = it })
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Background Alerts (Off by default)")
-            Switch(
-                checked = alertsEnabled,
-                onCheckedChange = { enable ->
-                    if (!enable) {
-                        alertsEnabled = false
-                        tokenStore.setAlertsEnabled(false)
-                        context.stopService(Intent(context, AnkaNotificationService::class.java))
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    } else {
-                        alertsEnabled = true
-                        tokenStore.setAlertsEnabled(true)
-                        ContextCompat.startForegroundService(context, Intent(context, AnkaNotificationService::class.java))
-                    }
-                },
-            )
-        }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Text("Phone Chat (Isolated)", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(8.dp))
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
             items(messages) { item ->
@@ -275,7 +284,7 @@ fun ChatScreen(
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text("Message ANKA (use keyboard mic)...") },
+                placeholder = { Text("Chat with ANKA (use keyboard mic)...") },
                 modifier = Modifier.weight(1f),
             )
             Button(
@@ -286,15 +295,154 @@ fun ChatScreen(
                     messages.add(ChatLine("You", text))
                     busy = true
                     scope.launch {
-                        val res = if (pcMode) api.sendCommand(config, text) else api.sendChat(config, text)
-                        res.onSuccess { messages.add(ChatLine("ANKA", it)) }
+                        api.sendChat(device, store, text)
+                            .onSuccess { messages.add(ChatLine("ANKA", it)) }
                             .onFailure { messages.add(ChatLine("Error", it.message ?: "Request failed")) }
                         busy = false
                     }
                 },
-            ) {
-                Text("Send")
+            ) { Text("Send") }
+        }
+    }
+}
+
+@Composable
+fun TasksRemindersTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTokenStore) {
+    var tasksText by remember { mutableStateOf("Loading...") }
+    var remindersText by remember { mutableStateOf("Loading...") }
+    var newTask by remember { mutableStateOf("") }
+    var newReminder by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+
+    suspend fun reload() {
+        api.fetchTasks(device, store).onSuccess { tasksText = it }.onFailure { tasksText = it.message ?: "Error" }
+        api.fetchReminders(device, store).onSuccess { remindersText = it }.onFailure { remindersText = it.message ?: "Error" }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Tasks & Reminders", style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(onClick = { scope.launch { reload() } }) { Text("Refresh") }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(value = newTask, onValueChange = { newTask = it }, label = { Text("New task") }, modifier = Modifier.weight(1f))
+            Button(enabled = newTask.isNotBlank(), onClick = {
+                val t = newTask.trim(); newTask = ""
+                scope.launch {
+                    api.sendCommand(device, store, "add task $t").onSuccess { feedback = it; reload() }
+                }
+            }) { Text("Add") }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(value = newReminder, onValueChange = { newReminder = it }, label = { Text("Reminder (e.g. Call at 2026-12-28T09:00:00)") }, modifier = Modifier.weight(1f))
+            Button(enabled = newReminder.isNotBlank(), onClick = {
+                val r = newReminder.trim(); newReminder = ""
+                scope.launch {
+                    api.sendCommand(device, store, "remind me $r").onSuccess { feedback = it; reload() }
+                }
+            }) { Text("Add") }
+        }
+        if (feedback.isNotEmpty()) Text(feedback, color = Color(0xFF34D058))
+        Spacer(Modifier.height(8.dp))
+        Text("To-Dos:", style = MaterialTheme.typography.labelLarge)
+        Text(tasksText)
+        Spacer(Modifier.height(8.dp))
+        Text("Reminders:", style = MaterialTheme.typography.labelLarge)
+        Text(remindersText)
+    }
+}
+
+@Composable
+fun VolumeTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTokenStore) {
+    var msg by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("PC Volume", style = MaterialTheme.typography.titleMedium)
+        listOf(
+            "Volume Up" to "volume up",
+            "Volume Down" to "volume down",
+            "Mute" to "mute volume",
+            "Unmute" to "unmute volume",
+        ).forEach { (label, cmd) ->
+            Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                scope.launch {
+                    api.sendCommand(device, store, cmd).onSuccess { msg = it }.onFailure { msg = it.message ?: "Failed" }
+                }
+            }) { Text(label) }
+        }
+        if (msg.isNotEmpty()) Text(msg)
+    }
+}
+
+@Composable
+fun StatusTab(
+    device: PairedDeviceConfig,
+    api: AnkaApiClient,
+    store: SecureTokenStore,
+    onUnpair: () -> Unit,
+) {
+    val context = LocalContext.current
+    var statusLabel by remember { mutableStateOf("Checking...") }
+    var alertsEnabled by remember { mutableStateOf(store.isAlertsEnabled()) }
+    var controlMsg by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        alertsEnabled = granted
+        store.setAlertsEnabled(granted)
+        if (granted) ContextCompat.startForegroundService(context, Intent(context, AnkaNotificationService::class.java))
+    }
+
+    suspend fun refresh() {
+        api.fetchSystemStatus(device, store)
+            .onSuccess { st -> statusLabel = "Connected: ${st.status} (${st.state})" }
+            .onFailure { statusLabel = it.message ?: "Offline / Removed" }
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Connection Status", style = MaterialTheme.typography.titleMedium)
+        Text(statusLabel)
+        Text("6-digit key code: ${device.verificationCode}")
+        Button(onClick = { scope.launch { refresh() } }, modifier = Modifier.fillMaxWidth()) { Text("Refresh Status") }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("pause", "resume", "stop").forEach { act ->
+                OutlinedButton(modifier = Modifier.weight(1f), onClick = {
+                    scope.launch { api.sendControl(device, store, act).onSuccess { controlMsg = it } }
+                }) { Text(act.replaceFirstChar { it.uppercase() }) }
             }
+        }
+        if (controlMsg.isNotEmpty()) Text(controlMsg)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Notifications (Off by default)")
+            Switch(
+                checked = alertsEnabled,
+                onCheckedChange = { enable ->
+                    if (!enable) {
+                        alertsEnabled = false
+                        store.setAlertsEnabled(false)
+                        context.stopService(Intent(context, AnkaNotificationService::class.java))
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        alertsEnabled = true
+                        store.setAlertsEnabled(true)
+                        ContextCompat.startForegroundService(context, Intent(context, AnkaNotificationService::class.java))
+                    }
+                },
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        OutlinedButton(onClick = onUnpair, modifier = Modifier.fillMaxWidth()) {
+            Text("Unpair Device", color = Color(0xFFFF6B6B))
         }
     }
 }
