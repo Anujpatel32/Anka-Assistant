@@ -14,7 +14,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QMessageBox
 
 from ai.generator import ResponseGenerator
-from ai.provider import AIProviderError, NvidiaProvider
+from ai.provider import AIProvider, AIProviderError, FallbackProvider, GroqProvider, NvidiaProvider
 from ai.tools import ToolRegistry
 from agents.proactive import ProactiveAgent
 from automation.intent_router import route_direct_command
@@ -38,7 +38,8 @@ from interface.orb_widget import RedOrbWidget
 from interface.settings_dialog import SettingsDialog
 from interface.tray import AnkaSystemTray
 from security.credentials import CredentialStore
-from security.permissions import ActionRequest, PermissionManager
+from security.permissions import ActionRequest, PermissionManager, RiskLevel
+from security.voice_permission import VoicePermissionVerifier
 from tasks.engine import TaskEngine
 from tasks.productivity import ProductivityStore
 from tasks.registry import register_phase7_tools
@@ -78,13 +79,22 @@ class AnkaController(QObject):
     _proactive_alert = Signal(str)
     _mobile_command = Signal(str)
     _mobile_control = Signal(str)
+    _task_plan_started = Signal(str, list)
+    _task_step_updated = Signal(int, str)
+    _task_plan_finished = Signal(str)
 
     def __init__(self, config_manager: ConfigManager) -> None:
         super().__init__()
         self._cm = config_manager
         cfg = self._cm.config
 
-        self._permissions = PermissionManager(confirm_callback=self._confirm_on_ui_thread)
+        self._voice = VoicePipeline(config_manager=self._cm)
+        self._voice_perm = VoicePermissionVerifier(
+            config_manager=self._cm,
+            voice_pipeline=self._voice,
+            on_status=self._system_note.emit,
+        )
+        self._permissions = PermissionManager(confirm_callback=self._confirm_by_voice)
         self._tools = ToolRegistry(self._permissions)
         register_phase3_tools(self._tools)
         register_phase6_tools(self._tools)
@@ -121,13 +131,8 @@ class AnkaController(QObject):
         )
 
         api_key = CredentialStore.get_nvidia_api_key() or ""
-        provider = NvidiaProvider(
-            api_key=api_key,
-            base_url=cfg.ai.base_url,
-            model=cfg.ai.model,
-        )
+        provider = self._build_ai_provider()
         self._generator = ResponseGenerator(config_manager=self._cm, provider=provider)
-        self._voice = VoicePipeline(config_manager=self._cm)
         self._voice.set_barge_in_callback(self._barge_in_triggered.emit)
         self._voice.tts.set_callbacks(
             on_start=lambda: self._state_changed.emit(OrbState.SPEAKING),
@@ -180,10 +185,12 @@ class AnkaController(QObject):
         self._voice_transcribed.connect(self.handle_user_message)
         self._system_note.connect(self.chat.append_system_note)
         self._barge_in_triggered.connect(self._on_barge_in)
-        self._confirm_requested.connect(self._show_confirm_dialog)
         self._proactive_alert.connect(self._on_proactive_alert)
         self._mobile_command.connect(self.handle_user_message)
         self._mobile_control.connect(self._on_mobile_control)
+        self._task_plan_started.connect(self.chat.show_task_plan)
+        self._task_step_updated.connect(self.chat.update_task_step)
+        self._task_plan_finished.connect(self.chat.finish_task_plan)
 
         # Orb signals
         self.orb.clicked.connect(self.toggle_chat)
@@ -197,6 +204,7 @@ class AnkaController(QObject):
         self.chat.message_submitted.connect(self.handle_user_message)
         self.chat.voice_requested.connect(self.start_listening)
         self.chat.interrupt_requested.connect(self.interrupt_all)
+        self.chat.stop_task_requested.connect(self.stop_active_task)
         self.chat.settings_requested.connect(self.open_settings)
         self.chat.clear_requested.connect(self._generator.context.clear)
 
@@ -254,12 +262,21 @@ class AnkaController(QObject):
         dlg.clear_history_requested.connect(self._generator.context.clear)
         dlg.exec()
 
+    def _build_ai_provider(self) -> AIProvider:
+        cfg = self._cm.config.ai
+        nvidia_key = CredentialStore.get_nvidia_api_key() or ""
+        primary = NvidiaProvider(api_key=nvidia_key, base_url=cfg.base_url, model=cfg.model)
+        groq_key = CredentialStore.get_groq_api_key() or ""
+        backup = (
+            GroqProvider(api_key=groq_key, base_url=cfg.backup_base_url, model=cfg.backup_model)
+            if (cfg.backup_enabled and groq_key)
+            else None
+        )
+        return FallbackProvider(primary=primary, backup=backup)
+
     def _reload_after_settings(self) -> None:
         cfg = self._cm.config
-        api_key = CredentialStore.get_nvidia_api_key() or ""
-        self._generator.set_provider(
-            NvidiaProvider(api_key=api_key, base_url=cfg.ai.base_url, model=cfg.ai.model)
-        )
+        self._generator.set_provider(self._build_ai_provider())
         self._voice.apply_config()
         self.orb.set_always_on_top(cfg.ui.always_on_top)
         self._mobile_server.stop()
@@ -315,24 +332,12 @@ class AnkaController(QObject):
 
         threading.Thread(target=_worker, name="ANKA-Listen", daemon=True).start()
 
-    def _confirm_on_ui_thread(self, request: ActionRequest) -> bool:
-        done = threading.Event()
-        result = [False]
-        self._confirm_requested.emit(request, done, result)
-        done.wait(timeout=60.0)
-        return result[0]
-
-    def _show_confirm_dialog(self, request: ActionRequest, done: threading.Event, result: list[bool]) -> None:
-        target_line = f"\nTarget: {request.target}" if request.target else ""
-        ans = QMessageBox.question(
-            self.chat if self.chat.isVisible() else None,
-            f"ANKA Permission ({request.risk.value.upper()} risk)",
-            f"Allow ANKA to run '{request.action_name}'?\n\n{request.description}{target_line}",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        result[0] = ans == QMessageBox.StandardButton.Yes
-        done.set()
+    def _confirm_by_voice(self, request: ActionRequest) -> bool:
+        self._state_changed.emit(OrbState.LISTENING)
+        approved, reason = self._voice_perm.request_approval(request)
+        if not approved:
+            self._system_note.emit(reason)
+        return approved
 
     def handle_user_message(self, text: str) -> None:
         cleaned = text.strip()
@@ -466,26 +471,19 @@ class AnkaController(QObject):
                 if not ok:
                     self._stream_finished.emit(prep_msg)
                     return
-                self._pending_confirmation = {
-                    "type": "whatsapp_send",
-                    "recipient": recipient,
-                    "message": message,
-                }
-                prompt = f"I've typed '{message}' for {recipient}. Should I send it?"
-                self._generator.context.add_assistant_message(prompt)
-                self._stream_finished.emit(prompt)
-                return
-
-            if tool_name in ("send_email", "send_messenger"):
-                desc = (
-                    f"send email to {args.get('to', '')} with subject '{args.get('subject', '')}'"
-                    if tool_name == "send_email"
-                    else f"send Messenger reply to {args.get('recipient', '')}"
+                req = ActionRequest(
+                    action_name="send_whatsapp",
+                    description=f"Send WhatsApp message '{message}' to {recipient}",
+                    risk=RiskLevel.HIGH,
+                    target=f"To: {recipient} | Message: {message}",
                 )
-                self._pending_confirmation = {"type": "tool", "tool_name": tool_name, "args": args}
-                prompt = f"Ready to {desc}. Should I send it?"
-                self._generator.context.add_assistant_message(prompt)
-                self._stream_finished.emit(prompt)
+                if not self._permissions.authorize(req):
+                    cancel_whatsapp_draft()
+                    self._stream_finished.emit("WhatsApp message cancelled.")
+                    return
+                res = confirm_send_whatsapp()
+                self._generator.context.add_assistant_message(res)
+                self._stream_finished.emit(res)
                 return
 
             if tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
@@ -620,6 +618,26 @@ class AnkaController(QObject):
         self.chat.append_system_note(msg)
         self.tray.showMessage("ANKA", msg)
         self._mobile_server.broadcast_message(msg)
+
+    def stop_active_task(self) -> None:
+        self._task_engine.cancel()
+        self.interrupt_all()
+        self._system_note.emit("Task stopped by user.")
+
+    def run_task_plan(self, plan: TaskPlan, step_args: list[dict] | None = None) -> None:
+        """Display all planned steps before execution, track progress, and allow Stop."""
+        self._task_plan_started.emit(plan.goal, [s.description for s in plan.steps])
+        self._state_changed.emit(OrbState.EXECUTING)
+
+        def _worker() -> None:
+            def _on_prog(step: PlanStep) -> None:
+                self._task_step_updated.emit(step.id - 1, step.status.value)
+
+            report = self._task_engine.execute_plan(plan, step_args=step_args, on_progress=_on_prog)
+            self._task_plan_finished.emit(report.status)
+            self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
+
+        threading.Thread(target=_worker, name="ANKA-TaskPlan", daemon=True).start()
 
     def _on_mobile_control(self, action: str) -> None:
         if action == "pause" and not self._voice.is_paused:

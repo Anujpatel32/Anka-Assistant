@@ -14,6 +14,8 @@ class ToolDefinition:
     description: str
     risk: RiskLevel
     handler: Callable[..., Any]
+    # Optional: raise or lower the risk based on the arguments of one call.
+    risk_for: Callable[[dict[str, Any]], RiskLevel] | None = None
     risk_evaluator: Callable[[dict[str, Any]], RiskLevel] | None = None
 
 
@@ -37,11 +39,11 @@ class ToolRegistry:
         tool = self._tools.get(tool_name)
         if tool is None:
             raise KeyError(f"Unknown tool: {tool_name}")
-        effective_risk = tool.risk_evaluator(kwargs) if tool.risk_evaluator else tool.risk
+        evaluator = tool.risk_for or tool.risk_evaluator
         req = ActionRequest(
             action_name=tool.name,
             description=tool.description,
-            risk=effective_risk,
+            risk=evaluator(kwargs) if evaluator else tool.risk,
             target=target,
         )
         if not self._permissions.authorize(req):

@@ -3,7 +3,7 @@ from ai.context import ConversationContext
 from ai.generator import ResponseGenerator
 from ai.planner import PlanStep, TaskPlan, TaskPlanner
 from ai.prompts import PromptManager
-from ai.provider import AIProvider, AIProviderError, NvidiaProvider
+from ai.provider import AIProvider, AIProviderError, FallbackProvider, GroqProvider, NvidiaProvider
 from ai.tools import ToolDefinition, ToolRegistry
 
 __all__ = [
