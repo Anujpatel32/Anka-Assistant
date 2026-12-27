@@ -588,12 +588,19 @@ class AnkaController(QObject):
             else:
                 target = str(next(iter(args.values()), ""))
             res = self._tools.execute(tool_name, target=target, origin=resolved_origin, **args)
-            res_text = "\n".join(res) if isinstance(res, list) else str(res)
+            if isinstance(res, list):
+                res_text = "\n".join(
+                    json.dumps(item, ensure_ascii=False) if isinstance(item, (dict, list)) else str(item)
+                    for item in res
+                )
+            else:
+                res_text = str(res)
             self._generator.context.add_assistant_message(f"[Executed {tool_name}]: {res_text[:500]}")
             self._system_note.emit(f"[{request_id}:{tool_name}] {res_text}")
 
             if depth < 2 and tool_name in (
                 "list_windows",
+                "list_chrome_profiles",
                 "list_directory",
                 "search_files",
                 "read_webpage",

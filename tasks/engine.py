@@ -102,7 +102,11 @@ class TaskEngine:
                     if step.tool_name:
                         target = str(next(iter(kwargs.values()), ""))
                         out = self._tools.execute(step.tool_name, target=target, origin=resolved_origin, **kwargs)
-                        step.result = "\n".join(out) if isinstance(out, list) else str(out)
+                        step.result = (
+                            "\n".join(str(item) for item in out)
+                            if isinstance(out, list)
+                            else str(out)
+                        )
                     else:
                         step.result = "Step completed."
                     step.status = StepStatus.COMPLETED
