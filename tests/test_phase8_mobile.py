@@ -15,6 +15,7 @@ def test_mobile_companion_auth_commands_and_websocket() -> None:
         on_command=commands.append,
         on_control=controls.append,
         get_status=lambda: {"state": "idle"},
+        on_mobile_chat=lambda msg: f"Mobile reply to: {msg}",
     )
     app = create_mobile_app(bridge, token_provider=lambda: "secret-tok-123")
     client = TestClient(app)
