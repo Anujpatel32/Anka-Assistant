@@ -34,7 +34,7 @@ class ToolRegistry:
     def get(self, name: str) -> ToolDefinition | None:
         return self._tools.get(name)
 
-    def execute(self, tool_name: str, target: str = "", **kwargs: Any) -> Any:
+    def execute(self, tool_name: str, target: str = "", origin: str = "remote", **kwargs: Any) -> Any:
         tool = self._tools.get(tool_name)
         if tool is None:
             raise KeyError(f"Unknown tool: {tool_name}")
@@ -43,6 +43,7 @@ class ToolRegistry:
             description=tool.description,
             risk=tool.risk_for(kwargs) if tool.risk_for else tool.risk,
             target=target,
+            origin=origin if origin == "local" else "remote",
         )
         if not self._permissions.authorize(req):
             raise PermissionError(f"Action '{tool.name}' was not authorized.")

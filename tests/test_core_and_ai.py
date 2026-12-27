@@ -82,7 +82,7 @@ def test_permission_manager_risk_levels() -> None:
     assert pm.authorize(ActionRequest("send_email", "Send email", RiskLevel.HIGH)) is False
 
     pm2 = PermissionManager(confirm_callback=lambda req: True)
-    assert pm2.authorize(ActionRequest("send_email", "Send email", RiskLevel.HIGH)) is True
+    assert pm2.authorize(ActionRequest("send_email", "Send email", RiskLevel.HIGH, origin="local")) is True
 
 
 def test_tool_registry_enforces_permissions() -> None:

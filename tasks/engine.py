@@ -70,7 +70,9 @@ class TaskEngine:
         step_args: list[dict[str, Any]] | None = None,
         max_retries: int = 1,
         on_progress: Callable[[PlanStep], None] | None = None,
+        origin: str = "remote",
     ) -> TaskExecutionReport:
+        resolved_origin = "local" if origin == "local" else "remote"
         self._cancel_event.clear()
         args_list = step_args or [{} for _ in plan.steps]
         results: list[str] = []
@@ -99,7 +101,7 @@ class TaskEngine:
                 try:
                     if step.tool_name:
                         target = str(next(iter(kwargs.values()), ""))
-                        out = self._tools.execute(step.tool_name, target=target, **kwargs)
+                        out = self._tools.execute(step.tool_name, target=target, origin=resolved_origin, **kwargs)
                         step.result = "\n".join(out) if isinstance(out, list) else str(out)
                     else:
                         step.result = "Step completed."

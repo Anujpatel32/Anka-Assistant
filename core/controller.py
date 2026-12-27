@@ -186,7 +186,7 @@ class AnkaController(QObject):
         self._system_note.connect(self.chat.append_system_note)
         self._barge_in_triggered.connect(self._on_barge_in)
         self._proactive_alert.connect(self._on_proactive_alert)
-        self._mobile_command.connect(self.handle_user_message)
+        self._mobile_command.connect(self.handle_mobile_command)
         self._mobile_control.connect(self._on_mobile_control)
         self._task_plan_started.connect(self.chat.show_task_plan)
         self._task_step_updated.connect(self.chat.update_task_step)
@@ -339,7 +339,12 @@ class AnkaController(QObject):
             self._system_note.emit(reason)
         return approved
 
-    def handle_user_message(self, text: str) -> None:
+    def handle_mobile_command(self, text: str) -> None:
+        """Handle a command originating from the mobile companion (remote origin)."""
+        self.handle_user_message(text, origin="remote")
+
+    def handle_user_message(self, text: str, origin: str = "local") -> None:
+        resolved_origin = "local" if origin == "local" else "remote"
         cleaned = text.strip()
         if not cleaned:
             return
@@ -354,8 +359,8 @@ class AnkaController(QObject):
         self.interrupt_all()
         self.chat.append_user_message(cleaned)
 
-        # Handle conversational yes/no confirmation for pending sensitive actions
-        if self._pending_confirmation is not None:
+        # Handle conversational yes/no confirmation for pending sensitive actions (local PC only)
+        if resolved_origin == "local" and self._pending_confirmation is not None:
             low_ans = cleaned.lower().rstrip(".!?")
             yes_words = {"yes", "yeah", "yep", "sure", "ok", "okay", "send", "send it", "confirm", "do it", "haan", "ha", "bhej do", "kar do"}
             no_words = {"no", "nope", "cancel", "stop", "don't", "dont", "abort", "nahi", "mat bhejo", "rehne do"}
@@ -388,7 +393,13 @@ class AnkaController(QObject):
                 args = dict(routed.args)
                 if routed.tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
                     args.setdefault("fallback_hwnd", self._last_external_hwnd)
-                self._execute_tool_dict(routed.tool_name, args, request_id=request_id, executed_calls=executed_calls)
+                self._execute_tool_dict(
+                    routed.tool_name,
+                    args,
+                    request_id=request_id,
+                    executed_calls=executed_calls,
+                    origin=resolved_origin,
+                )
                 return
 
             try:
@@ -429,6 +440,7 @@ class AnkaController(QObject):
                         match.group(1).strip(),
                         request_id=request_id,
                         executed_calls=executed_calls,
+                        origin=resolved_origin,
                     )
                     return
                 if buffered and not streaming_to_ui["active"]:
@@ -453,7 +465,9 @@ class AnkaController(QObject):
         depth: int = 0,
         request_id: str = "",
         executed_calls: set[tuple[str, str]] | None = None,
+        origin: str = "remote",
     ) -> None:
+        resolved_origin = "local" if origin == "local" else "remote"
         if executed_calls is None:
             executed_calls = set()
         sig_key = (tool_name, json.dumps(args, sort_keys=True, default=str))
@@ -476,10 +490,16 @@ class AnkaController(QObject):
                     description=f"Send WhatsApp message '{message}' to {recipient}",
                     risk=RiskLevel.HIGH,
                     target=f"To: {recipient} | Message: {message}",
+                    origin=resolved_origin,
                 )
                 if not self._permissions.authorize(req):
                     cancel_whatsapp_draft()
-                    self._stream_finished.emit("WhatsApp message cancelled.")
+                    if resolved_origin != "local":
+                        self._stream_finished.emit(
+                            f"Action '{tool_name}' requires local confirmation at the PC and cannot be approved from the phone."
+                        )
+                    else:
+                        self._stream_finished.emit("WhatsApp message cancelled.")
                     return
                 res = confirm_send_whatsapp()
                 self._generator.context.add_assistant_message(res)
@@ -494,7 +514,7 @@ class AnkaController(QObject):
                 target = f"To: {args.get('recipient', '')}\nMessage: {args.get('message', '')[:300]}"
             else:
                 target = str(next(iter(args.values()), ""))
-            res = self._tools.execute(tool_name, target=target, **args)
+            res = self._tools.execute(tool_name, target=target, origin=resolved_origin, **args)
             res_text = "\n".join(res) if isinstance(res, list) else str(res)
             self._generator.context.add_assistant_message(f"[Executed {tool_name}]: {res_text[:500]}")
             self._system_note.emit(f"[{request_id}:{tool_name}] {res_text}")
@@ -530,6 +550,7 @@ class AnkaController(QObject):
                         depth=depth + 1,
                         request_id=request_id,
                         executed_calls=executed_calls,
+                        origin=resolved_origin,
                     )
                     return
                 self._stream_finished.emit(follow_up)
@@ -549,15 +570,27 @@ class AnkaController(QObject):
             if ok:
                 # Retry once after successful OAuth
                 executed_calls.discard(sig_key)
-                self._execute_tool_dict(tool_name, args, depth=depth, request_id=request_id, executed_calls=executed_calls)
+                self._execute_tool_dict(
+                    tool_name,
+                    args,
+                    depth=depth,
+                    request_id=request_id,
+                    executed_calls=executed_calls,
+                    origin=resolved_origin,
+                )
                 return
             msg = f"Your Gmail account is not connected yet. Please complete Google authorization to continue. ({auth_msg})"
             self._system_note.emit(msg)
             self._stream_finished.emit(msg)
         except PermissionError as exc:
             self._generator.context.add_assistant_message(f"[Tool {tool_name} cancelled]: {exc}")
-            self._system_note.emit(f"Action cancelled: {exc}")
-            self._stream_finished.emit("Action cancelled because permission was not granted.")
+            if resolved_origin != "local":
+                msg = f"Action '{tool_name}' requires local confirmation at the PC and cannot be approved from the phone."
+                self._system_note.emit(msg)
+                self._stream_finished.emit(msg)
+            else:
+                self._system_note.emit(f"Action cancelled: {exc}")
+                self._stream_finished.emit("Action cancelled because permission was not granted.")
         except Exception as exc:
             self._generator.context.add_assistant_message(f"[Tool {tool_name} failed]: {exc}")
             self._stream_error.emit(f"Tool execution failed: {exc}")
@@ -589,6 +622,7 @@ class AnkaController(QObject):
         depth: int = 0,
         request_id: str = "",
         executed_calls: set[tuple[str, str]] | None = None,
+        origin: str = "remote",
     ) -> None:
         try:
             payload = _parse_tool_json(raw_json)
@@ -596,7 +630,14 @@ class AnkaController(QObject):
             args = payload.get("args") or {}
             if not isinstance(args, dict):
                 args = {}
-            self._execute_tool_dict(tool_name, args, depth=depth, request_id=request_id, executed_calls=executed_calls)
+            self._execute_tool_dict(
+                tool_name,
+                args,
+                depth=depth,
+                request_id=request_id,
+                executed_calls=executed_calls,
+                origin=origin,
+            )
         except Exception as exc:
             self._stream_error.emit(f"Tool execution failed: {exc}")
 
@@ -624,8 +665,9 @@ class AnkaController(QObject):
         self.interrupt_all()
         self._system_note.emit("Task stopped by user.")
 
-    def run_task_plan(self, plan: TaskPlan, step_args: list[dict] | None = None) -> None:
+    def run_task_plan(self, plan: TaskPlan, step_args: list[dict] | None = None, origin: str = "local") -> None:
         """Display all planned steps before execution, track progress, and allow Stop."""
+        resolved_origin = "local" if origin == "local" else "remote"
         self._task_plan_started.emit(plan.goal, [s.description for s in plan.steps])
         self._state_changed.emit(OrbState.EXECUTING)
 
@@ -633,9 +675,19 @@ class AnkaController(QObject):
             def _on_prog(step: PlanStep) -> None:
                 self._task_step_updated.emit(step.id - 1, step.status.value)
 
-            report = self._task_engine.execute_plan(plan, step_args=step_args, on_progress=_on_prog)
+            report = self._task_engine.execute_plan(
+                plan,
+                step_args=step_args,
+                on_progress=_on_prog,
+                origin=resolved_origin,
+            )
             self._task_plan_finished.emit(report.status)
-            self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
+            if report.status == "cancelled" and resolved_origin != "local":
+                self._stream_finished.emit(
+                    f"Task '{report.goal}' was cancelled: remote phone commands cannot run actions that require local PC confirmation."
+                )
+            else:
+                self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
 
         threading.Thread(target=_worker, name="ANKA-TaskPlan", daemon=True).start()
 
