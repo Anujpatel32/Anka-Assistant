@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from datetime import datetime
 import hmac
 import logging
 import socket
@@ -152,9 +154,24 @@ def create_mobile_app(
     app = FastAPI(title="ANKA Local Mobile Companion", docs_url=None, redoc_url=None)
     clients: set[WebSocket] = set()
     ws_phone_ids: dict[WebSocket, str] = {}
+    alert_backlog: deque[dict[str, Any]] = deque(maxlen=50)
+    alert_seq = {"n": 0}
     app.state.ws_clients = clients
     app.state.ws_phone_ids = ws_phone_ids
+    app.state.alert_backlog = alert_backlog
     app.state.loop = None
+
+    def _record_alert(text: str) -> dict[str, Any]:
+        alert_seq["n"] += 1
+        entry = {
+            "id": alert_seq["n"],
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "message": text,
+        }
+        alert_backlog.append(entry)
+        return entry
+
+    app.state.record_alert = _record_alert
 
     def _authenticate(provided: str) -> str | None:
         tok = (provided or "").strip()
@@ -197,6 +214,11 @@ def create_mobile_app(
             "allowlisted_controls": list(ALLOWLISTED_CONTROLS),
         }
 
+    @app.get("/alerts", dependencies=[Depends(_verify_token)])
+    def get_missed_alerts(since_id: int = Query(default=0, ge=0)) -> dict[str, Any]:
+        missed = [a for a in list(alert_backlog) if int(a["id"]) > since_id]
+        return {"alerts": missed, "latest_id": alert_seq["n"]}
+
     @app.post("/command", dependencies=[Depends(_verify_token)])
     def post_command(payload: CommandPayload) -> dict[str, str]:
         cmd = payload.command.strip()
@@ -222,7 +244,11 @@ def create_mobile_app(
         return {"status": "ok", "action": act}
 
     @app.websocket("/ws")
-    async def websocket_endpoint(ws: WebSocket, token: str = Query(default="")) -> None:
+    async def websocket_endpoint(
+        ws: WebSocket,
+        token: str = Query(default=""),
+        since_id: int | None = Query(default=None),
+    ) -> None:
         app.state.loop = asyncio.get_running_loop()
         phone_id = _authenticate(token)
         if phone_id is None:
@@ -231,6 +257,10 @@ def create_mobile_app(
         await ws.accept()
         clients.add(ws)
         ws_phone_ids[ws] = phone_id
+        if since_id is not None:
+            for item in list(alert_backlog):
+                if int(item["id"]) > since_id:
+                    await ws.send_json({"type": "alert", **item})
         try:
             while True:
                 if phone_id != "legacy" and phone_token_store is not None:
@@ -318,6 +348,7 @@ class MobileServerManager:
         self._server = None
 
     def broadcast_message(self, text: str) -> None:
+        self._app.state.record_alert(text)
         loop = getattr(self._app.state, "loop", None)
         if loop is not None and not loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._app.state.broadcast(text), loop)

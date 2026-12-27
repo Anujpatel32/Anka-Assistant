@@ -1,8 +1,15 @@
 package com.anka.companion
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.launch
@@ -92,7 +100,9 @@ class MainActivity : ComponentActivity() {
                         ChatScreen(
                             config = paired!!,
                             api = api,
+                            tokenStore = tokenStore,
                             onUnpair = {
+                                stopService(Intent(this, AnkaNotificationService::class.java))
                                 tokenStore.clear()
                                 paired = null
                             },
@@ -156,27 +166,49 @@ fun PairingScreen(
 fun ChatScreen(
     config: PairingConfig,
     api: AnkaApiClient,
+    tokenStore: SecureTokenStore,
     onUnpair: () -> Unit,
 ) {
+    val context = LocalContext.current
     val messages = remember { mutableStateListOf<ChatLine>() }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var pcMode by remember { mutableStateOf(false) }
+    var alertsEnabled by remember { mutableStateOf(tokenStore.isAlertsEnabled()) }
     var statusLabel by remember { mutableStateOf("Status: Checking...") }
     var allowedControls by remember { mutableStateOf(listOf("pause", "resume", "stop")) }
     val scope = rememberCoroutineScope()
 
-    suspend fun refreshStatus() {
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            alertsEnabled = true
+            tokenStore.setAlertsEnabled(true)
+            ContextCompat.startForegroundService(context, Intent(context, AnkaNotificationService::class.java))
+        } else {
+            alertsEnabled = false
+            tokenStore.setAlertsEnabled(false)
+        }
+    }
+
+    suspend fun refreshStatusAndMissedAlerts() {
         api.fetchSystemStatus(config)
             .onSuccess { st ->
                 statusLabel = "PC: ${st.status} (${st.state})"
                 if (st.allowlistedControls.isNotEmpty()) allowedControls = st.allowlistedControls
             }
             .onFailure { statusLabel = "PC: Offline / Unauthorized" }
+
+        val sinceId = tokenStore.getLastAlertId()
+        api.fetchMissedAlerts(config, sinceId).onSuccess { (missed, latestId) ->
+            missed.forEach { a -> messages.add(ChatLine("Alert", a.message)) }
+            if (latestId > sinceId) tokenStore.setLastAlertId(latestId)
+        }
     }
 
     LaunchedEffect(config.baseUrl, config.token) {
-        refreshStatus()
+        refreshStatusAndMissedAlerts()
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
@@ -186,7 +218,7 @@ fun ChatScreen(
         ) {
             Text(statusLabel, style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = { scope.launch { refreshStatus() } }) { Text("Refresh") }
+                OutlinedButton(onClick = { scope.launch { refreshStatusAndMissedAlerts() } }) { Text("Refresh") }
                 OutlinedButton(onClick = onUnpair) { Text("Unpair") }
             }
         }
@@ -198,7 +230,7 @@ fun ChatScreen(
                     onClick = {
                         scope.launch {
                             api.sendControl(config, act)
-                                .onSuccess { messages.add(ChatLine("Control", it)); refreshStatus() }
+                                .onSuccess { messages.add(ChatLine("Control", it)); refreshStatusAndMissedAlerts() }
                                 .onFailure { messages.add(ChatLine("Error", it.message ?: "Control failed")) }
                         }
                     },
@@ -211,6 +243,27 @@ fun ChatScreen(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (pcMode) "Mode: PC Command (Low-risk only)" else "Mode: Mobile Chat")
             Switch(checked = pcMode, onCheckedChange = { pcMode = it })
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Background Alerts (Off by default)")
+            Switch(
+                checked = alertsEnabled,
+                onCheckedChange = { enable ->
+                    if (!enable) {
+                        alertsEnabled = false
+                        tokenStore.setAlertsEnabled(false)
+                        context.stopService(Intent(context, AnkaNotificationService::class.java))
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        alertsEnabled = true
+                        tokenStore.setAlertsEnabled(true)
+                        ContextCompat.startForegroundService(context, Intent(context, AnkaNotificationService::class.java))
+                    }
+                },
+            )
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
