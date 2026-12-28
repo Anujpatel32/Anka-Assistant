@@ -10,12 +10,27 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
+data class TopAppUsage(
+    val name: String,
+    val ramMb: Double,
+    val cpuPercent: Double,
+)
+
 data class SystemStatus(
     val app: String,
     val status: String,
     val state: String,
     val deviceName: String,
     val allowlistedControls: List<String>,
+    val cpuPercent: Double = 0.0,
+    val ramPercent: Double = 0.0,
+    val ramUsedGb: Double = 0.0,
+    val ramTotalGb: Double = 0.0,
+    val diskPercent: Double = 0.0,
+    val diskFreeGb: Double = 0.0,
+    val batteryPercent: Int? = null,
+    val batteryPlugged: Boolean? = null,
+    val topApps: List<TopAppUsage> = emptyList(),
 )
 
 data class MissedAlert(
@@ -171,12 +186,36 @@ class AnkaApiClient {
                 val ctrls = buildList {
                     if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
                 }
+                val appsArr = obj.optJSONArray("top_apps")
+                val apps = buildList {
+                    if (appsArr != null) {
+                        for (i in 0 until appsArr.length()) {
+                            val a = appsArr.getJSONObject(i)
+                            add(
+                                TopAppUsage(
+                                    name = a.optString("name", ""),
+                                    ramMb = a.optDouble("ram_mb", 0.0),
+                                    cpuPercent = a.optDouble("cpu_percent", 0.0),
+                                ),
+                            )
+                        }
+                    }
+                }
                 SystemStatus(
                     app = obj.optString("app", "ANKA"),
                     status = obj.optString("status", "unknown"),
                     state = obj.optString("state", "idle"),
                     deviceName = obj.optString("device_name", ""),
                     allowlistedControls = ctrls,
+                    cpuPercent = obj.optDouble("cpu_percent", 0.0),
+                    ramPercent = obj.optDouble("ram_percent", 0.0),
+                    ramUsedGb = obj.optDouble("ram_used_gb", 0.0),
+                    ramTotalGb = obj.optDouble("ram_total_gb", 0.0),
+                    diskPercent = obj.optDouble("disk_percent", 0.0),
+                    diskFreeGb = obj.optDouble("disk_free_gb", 0.0),
+                    batteryPercent = if (obj.isNull("battery_percent")) null else obj.optInt("battery_percent"),
+                    batteryPlugged = if (obj.isNull("battery_plugged")) null else obj.optBoolean("battery_plugged"),
+                    topApps = apps,
                 )
             }
         }

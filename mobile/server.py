@@ -12,6 +12,7 @@ from typing import Any, Callable
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from core.resources import get_pc_status_details
 from mobile.pairing import DevicePairingManager
 
 logger = logging.getLogger("anka.mobile.server")
@@ -172,12 +173,14 @@ def create_mobile_app(
     def system_status() -> dict[str, Any]:
         st = bridge.get_status()
         dev = pairing.get_device()
+        details = get_pc_status_details()
         return {
             "status": "running",
             "app": "ANKA",
             "state": st.get("state", "idle"),
             "device_name": dev.device_name if dev else "",
             "allowlisted_controls": list(ALLOWLISTED_CONTROLS),
+            **details,
         }
 
     @app.get("/alerts", dependencies=[Depends(_verify_session)])
