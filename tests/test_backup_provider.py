@@ -58,7 +58,7 @@ def test_fallback_provider_raises_when_no_backup() -> None:
 def test_groq_provider_defaults_and_key_redaction() -> None:
     gp = GroqProvider(api_key="gsk_test1234567890")
     assert gp.base_url == "https://api.groq.com/openai/v1"
-    assert gp.model == "llama-3.3-70b-versatile"
+    assert gp.model == "openai/gpt-oss-120b"
 
     filt = SecretRedactingFilter()
     rec = logging.LogRecord("anka", logging.INFO, "", 0, "key=gsk_test1234567890", (), None)

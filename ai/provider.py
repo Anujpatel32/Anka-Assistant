@@ -206,7 +206,7 @@ class GroqProvider(OpenAICompatibleProvider):
         self,
         api_key: str,
         base_url: str = "https://api.groq.com/openai/v1",
-        model: str = "llama-3.3-70b-versatile",
+        model: str = "openai/gpt-oss-120b",
         timeout: float = 45.0,
     ) -> None:
         super().__init__(api_key=api_key, base_url=base_url, model=model, timeout=timeout)

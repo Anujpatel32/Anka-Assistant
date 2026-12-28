@@ -72,6 +72,7 @@ class SettingsDialog(QDialog):
     clear_history_requested = Signal()
     _test_finished = Signal(bool, str)
     _models_loaded = Signal(list, str)
+    _groq_models_loaded = Signal(list, str)
     _enroll_status = Signal(str, bool)
     _gmail_auth_finished = Signal(bool, str)
     _health_finished = Signal(object)
@@ -99,6 +100,7 @@ class SettingsDialog(QDialog):
         self._load_values()
         self._test_finished.connect(self._on_test_finished)
         self._models_loaded.connect(self._on_models_loaded)
+        self._groq_models_loaded.connect(self._on_groq_models_loaded)
         self._enroll_status.connect(self._on_enroll_status)
         self._gmail_auth_finished.connect(self._on_gmail_auth_finished)
         self._health_finished.connect(self._on_health_finished)
@@ -200,7 +202,13 @@ class SettingsDialog(QDialog):
         self._backup_enabled = QCheckBox("Enable Groq backup provider when NVIDIA fails or rate-limits")
         self._backup_model = QComboBox()
         self._backup_model.setEditable(True)
-        self._backup_model.addItems(["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"])
+        self._backup_model.addItems(["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"])
+        backup_model_row = QHBoxLayout()
+        backup_model_row.addWidget(self._backup_model, stretch=1)
+        self._btn_refresh_groq_models = QPushButton("Refresh")
+        self._btn_refresh_groq_models.setToolTip("Fetch live available models from Groq API")
+        self._btn_refresh_groq_models.clicked.connect(self._refresh_groq_models)
+        backup_model_row.addWidget(self._btn_refresh_groq_models)
         self._backup_key = QLineEdit()
         self._backup_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._backup_key.setPlaceholderText("Groq API Key (stored in Windows Credential Manager)")
@@ -216,7 +224,7 @@ class SettingsDialog(QDialog):
         form.addRow("Default Response Length:", self._ai_length)
         form.addRow("Temperature:", self._ai_temp)
         form.addRow("", self._backup_enabled)
-        form.addRow("Backup Model (Groq):", self._backup_model)
+        form.addRow("Backup Model (Groq):", backup_model_row)
         form.addRow("Groq API Key:", backup_key_row)
         return w
 
@@ -799,6 +807,37 @@ class SettingsDialog(QDialog):
         if current:
             self._ai_model.setCurrentText(current)
         QMessageBox.information(self, "Refresh Models", f"Loaded {len(models)} live models from NVIDIA.")
+
+    def _refresh_groq_models(self) -> None:
+        key = self._backup_key.text().strip()
+        self._btn_refresh_groq_models.setEnabled(False)
+        self._btn_refresh_groq_models.setText("Loading...")
+
+        def _worker() -> None:
+            provider = GroqProvider(api_key=key, timeout=15.0)
+            try:
+                models = provider.list_models()
+                self._groq_models_loaded.emit(models, "")
+            except AIProviderError as exc:
+                self._groq_models_loaded.emit([], str(exc))
+
+        threading.Thread(target=_worker, name="ANKA-ListGroqModels", daemon=True).start()
+
+    def _on_groq_models_loaded(self, models: list, error: str) -> None:
+        self._btn_refresh_groq_models.setEnabled(True)
+        self._btn_refresh_groq_models.setText("Refresh")
+        if error:
+            QMessageBox.warning(self, "Refresh Groq Models", error)
+            return
+        if not models:
+            QMessageBox.information(self, "Refresh Groq Models", "No models returned by Groq API.")
+            return
+        current = self._backup_model.currentText().strip()
+        self._backup_model.clear()
+        self._backup_model.addItems(models)
+        if current:
+            self._backup_model.setCurrentText(current)
+        QMessageBox.information(self, "Refresh Groq Models", f"Loaded {len(models)} live models from Groq.")
 
     def _start_voice_enrollment(self) -> None:
         if self._voice_pipeline is None:

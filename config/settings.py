@@ -16,7 +16,7 @@ LOGS_DIR = BASE_DIR / "logs"
 CONFIG_FILE = DATA_DIR / "config.json"
 
 
-@dataclass  
+@dataclass      
 class AIConfig:
     provider: str = "nvidia"
     base_url: str = "https://integrate.api.nvidia.com/v1"
@@ -28,7 +28,7 @@ class AIConfig:
     backup_enabled: bool = False
     backup_provider: str = "groq"
     backup_base_url: str = "https://api.groq.com/openai/v1"
-    backup_model: str = "llama-3.3-70b-versatile"
+    backup_model: str = "openai/gpt-oss-120b"
 
 
 @dataclass
