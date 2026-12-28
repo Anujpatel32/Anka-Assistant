@@ -34,6 +34,7 @@ from integrations.registry import register_phase6_tools
 from integrations.whatsapp import cancel_whatsapp_draft, confirm_send_whatsapp, prepare_whatsapp_message
 from memory.learner import MemoryManager
 from memory.tools import register_memory_tools
+from mobile.file_transfer import FileTransferManager
 from mobile.pairing import DevicePairingManager
 from mobile.server import MobileBridge, MobileServerManager
 from core.events import OrbState
@@ -157,6 +158,7 @@ class AnkaController(QObject):
                 on_complete_task=lambda tid: self._tools.execute("complete_task", origin="approved_phone", todo_id=tid),
                 on_add_reminder=lambda msg, due: self._tools.execute("add_reminder", origin="approved_phone", message=msg, due_at=due),
                 on_action_history=self._get_action_history_for_phone,
+                file_transfer=FileTransferManager(lambda: self._cm.config.mobile.file_transfer_folder),
             ),
             pairing_manager=self._pairing_mgr,
         )

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -243,7 +244,7 @@ fun MainTabsScreen(
     var activeGoal by remember { mutableStateOf("") }
     var stopFeedback by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    val tabs = listOf("Chat", "Tasks", "Volume", "History", "Status")
+    val tabs = listOf("Chat", "Tasks", "Volume", "Files", "History", "Status")
 
     LaunchedEffect(selectedTab) {
         api.fetchSystemStatus(device, tokenStore).onSuccess { st ->
@@ -294,7 +295,8 @@ fun MainTabsScreen(
                 0 -> PhoneChatTab(device, api, tokenStore)
                 1 -> TasksRemindersTab(device, api, tokenStore)
                 2 -> VolumeTab(device, api, tokenStore)
-                3 -> HistoryTab(device, api, tokenStore)
+                3 -> FilesTab(device, api, tokenStore)
+                4 -> HistoryTab(device, api, tokenStore)
                 else -> StatusTab(device, api, tokenStore, onUnpair)
             }
         }
@@ -445,6 +447,129 @@ fun VolumeTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureToken
             }) { Text(label) }
         }
         if (msg.isNotEmpty()) Text(msg)
+    }
+}
+
+@Composable
+fun FilesTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTokenStore) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var enabled by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf("Loading...") }
+    var busy by remember { mutableStateOf(false) }
+    val files = remember { mutableStateListOf<PcFileItem>() }
+    var pendingDownloadName by remember { mutableStateOf<String?>(null) }
+
+    suspend fun reload() {
+        api.fetchFiles(device, store)
+            .onSuccess { resp ->
+                enabled = resp.enabled
+                files.clear()
+                files.addAll(resp.files)
+                statusMsg = if (!resp.enabled) {
+                    resp.message.ifBlank { "File transfer is disabled until you choose a folder on the PC." }
+                } else if (resp.files.isEmpty()) {
+                    "Folder is empty."
+                } else {
+                    ""
+                }
+            }
+            .onFailure {
+                enabled = false
+                statusMsg = it.message ?: "Failed to check file transfer status"
+            }
+    }
+
+    val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || !enabled) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true
+            try {
+                var displayName = "upload_${System.currentTimeMillis()}"
+                var declaredSize = -1L
+                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) {
+                            val raw = cursor.getString(nameIdx)
+                            if (!raw.isNullOrBlank()) displayName = raw
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            declaredSize = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+                val maxBytes = 100L * 1024L * 1024L
+                if (declaredSize > maxBytes) {
+                    statusMsg = "File exceeds the 100 MB limit."
+                    return@launch
+                }
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null) {
+                    statusMsg = "Could not read selected file."
+                    return@launch
+                }
+                api.uploadFile(device, store, displayName, bytes)
+                    .onSuccess { msg -> statusMsg = msg; reload() }
+                    .onFailure { statusMsg = it.message ?: "Upload failed" }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val downloadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val targetName = pendingDownloadName
+        pendingDownloadName = null
+        if (uri == null || targetName == null || !enabled) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true
+            try {
+                api.downloadFile(device, store, targetName)
+                    .onSuccess { bytes ->
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        statusMsg = "Saved '$targetName' (not opened)."
+                    }
+                    .onFailure { statusMsg = it.message ?: "Download failed" }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Files (100 MB max)", style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(enabled = !busy, onClick = { scope.launch { reload() } }) { Text("Refresh") }
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(
+            enabled = enabled && !busy,
+            onClick = { uploadLauncher.launch(arrayOf("*/*")) },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Send File to PC") }
+        Spacer(Modifier.height(8.dp))
+        if (statusMsg.isNotEmpty()) Text(statusMsg)
+        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            items(files) { item ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("${item.name} (${item.sizeBytes} B)", modifier = Modifier.weight(1f))
+                    OutlinedButton(
+                        enabled = enabled && !busy,
+                        onClick = {
+                            pendingDownloadName = item.name
+                            downloadLauncher.launch(item.name)
+                        },
+                    ) { Text("Save") }
+                }
+            }
+        }
     }
 }
 

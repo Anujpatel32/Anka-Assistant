@@ -73,6 +73,7 @@ class MobileConfig:
     bind_lan: bool = False
     port: int = 8765
     remote_url: str = ""  # Optional Tailscale / Cloudflare Tunnel URL for off-Wi-Fi access
+    file_transfer_folder: str = ""  # Chosen folder for phone<->PC file transfers; empty disables transfers
 
 
 @dataclass
