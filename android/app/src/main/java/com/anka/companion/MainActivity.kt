@@ -243,7 +243,7 @@ fun MainTabsScreen(
     var activeGoal by remember { mutableStateOf("") }
     var stopFeedback by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    val tabs = listOf("Chat", "Tasks", "Volume", "Status")
+    val tabs = listOf("Chat", "Tasks", "Volume", "History", "Status")
 
     LaunchedEffect(selectedTab) {
         api.fetchSystemStatus(device, tokenStore).onSuccess { st ->
@@ -294,6 +294,7 @@ fun MainTabsScreen(
                 0 -> PhoneChatTab(device, api, tokenStore)
                 1 -> TasksRemindersTab(device, api, tokenStore)
                 2 -> VolumeTab(device, api, tokenStore)
+                3 -> HistoryTab(device, api, tokenStore)
                 else -> StatusTab(device, api, tokenStore, onUnpair)
             }
         }
@@ -444,6 +445,42 @@ fun VolumeTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureToken
             }) { Text(label) }
         }
         if (msg.isNotEmpty()) Text(msg)
+    }
+}
+
+@Composable
+fun HistoryTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTokenStore) {
+    val items = remember { mutableStateListOf<ActionHistoryItem>() }
+    var status by remember { mutableStateOf("Loading...") }
+    val scope = rememberCoroutineScope()
+
+    suspend fun reload() {
+        api.fetchActionHistory(device, store)
+            .onSuccess { list ->
+                items.clear()
+                items.addAll(list)
+                status = if (list.isEmpty()) "No action history recorded yet." else ""
+            }
+            .onFailure { status = it.message ?: "Failed to load history" }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Action History", style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(onClick = { scope.launch { reload() } }) { Text("Refresh") }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (status.isNotEmpty()) Text(status)
+        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            items(items) { e ->
+                val verdict = if (e.approved) "Approved" else "Denied"
+                val line = "[${e.timestamp}] [${e.origin}] ${e.actionName} (${e.risk}) -> $verdict" +
+                    if (e.summary.isNotBlank()) " | ${e.summary}" else ""
+                Text(line, modifier = Modifier.padding(vertical = 4.dp))
+            }
+        }
     }
 }
 
