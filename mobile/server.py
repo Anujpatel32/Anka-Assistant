@@ -31,6 +31,7 @@ class MobileBridge:
     on_add_task: Callable[[str, str], str] | None = None
     on_complete_task: Callable[[int], str] | None = None
     on_add_reminder: Callable[[str, str], str] | None = None
+    on_action_history: Callable[[int], list[dict[str, Any]]] | None = None
 
 
 class CommandPayload(BaseModel):
@@ -189,6 +190,11 @@ def create_mobile_app(
     def get_missed_alerts(since_id: int = Query(default=0, ge=0)) -> dict[str, Any]:
         missed = [a for a in list(alert_backlog) if int(a["id"]) > since_id]
         return {"alerts": missed, "latest_id": alert_seq["n"]}
+
+    @app.get("/action_history", dependencies=[Depends(_verify_session)])
+    def get_action_history(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
+        entries = bridge.on_action_history(limit) if bridge.on_action_history else []
+        return {"entries": entries}
 
     @app.get("/tasks", dependencies=[Depends(_verify_session)])
     def get_tasks() -> dict[str, str]:

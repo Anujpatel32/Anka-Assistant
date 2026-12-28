@@ -156,6 +156,7 @@ class AnkaController(QObject):
                 on_add_task=lambda title, prio: self._tools.execute("add_task", origin="approved_phone", title=title, priority=prio),
                 on_complete_task=lambda tid: self._tools.execute("complete_task", origin="approved_phone", todo_id=tid),
                 on_add_reminder=lambda msg, due: self._tools.execute("add_reminder", origin="approved_phone", message=msg, due_at=due),
+                on_action_history=self._get_action_history_for_phone,
             ),
             pairing_manager=self._pairing_mgr,
         )
@@ -949,6 +950,20 @@ class AnkaController(QObject):
                 self._active_task_plan = None
 
         threading.Thread(target=_worker, name="ANKA-TaskPlan", daemon=True).start()
+
+    def _get_action_history_for_phone(self, limit: int = 30) -> list[dict]:
+        return [
+            {
+                "id": e.id,
+                "timestamp": e.timestamp,
+                "action_name": e.action_name,
+                "risk": e.risk,
+                "origin": e.origin,
+                "approved": e.approved,
+                "summary": e.summary,
+            }
+            for e in self._audit.list_recent(limit=limit)
+        ]
 
     def _get_mobile_status(self) -> dict:
         active = getattr(self, "_active_task_plan", None)

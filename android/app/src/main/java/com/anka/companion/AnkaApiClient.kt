@@ -41,6 +41,15 @@ data class MissedAlert(
     val message: String,
 )
 
+data class ActionHistoryItem(
+    val timestamp: String,
+    val actionName: String,
+    val risk: String,
+    val origin: String,
+    val approved: Boolean,
+    val summary: String,
+)
+
 class AnkaApiClient {
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -402,6 +411,41 @@ class AnkaApiClient {
                 }
             }
             alerts to obj.optInt("latest_id", sinceId)
+        }
+    }
+
+    suspend fun fetchActionHistory(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        limit: Int = 30,
+    ): Result<List<ActionHistoryItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/action_history?limit=$limit")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .get()
+                    .build()
+            }
+            val arr = JSONObject(raw).optJSONArray("entries")
+            buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        add(
+                            ActionHistoryItem(
+                                timestamp = item.optString("timestamp", ""),
+                                actionName = item.optString("action_name", ""),
+                                risk = item.optString("risk", ""),
+                                origin = item.optString("origin", ""),
+                                approved = item.optBoolean("approved", false),
+                                summary = item.optString("summary", ""),
+                            ),
+                        )
+                    }
+                }
+            }
         }
     }
 
