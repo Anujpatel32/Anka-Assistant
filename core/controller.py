@@ -1050,12 +1050,7 @@ class AnkaController(QObject):
         """Display all planned steps before execution, track progress, and allow Stop."""
         self._ensure_sync_state()
         resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
-        task_engine = getattr(self, "_task_engine", None)
-        if (cancel_event is not None and cancel_event.is_set()) or (
-            task_engine is not None and task_engine._cancel_event.is_set()
-        ):
-            if task_engine is not None:
-                task_engine._cancel_event.clear()
+        if cancel_event is not None and cancel_event.is_set():
             if resolved_origin == "local":
                 self._pc_busy.clear()
             msg = f"Task '{plan.goal}' cancelled (0/{len(plan.steps)} steps)."

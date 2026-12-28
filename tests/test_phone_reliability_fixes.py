@@ -68,14 +68,21 @@ def test_stop_cancels_phone_ai_and_blocks_pending_tool_and_plan_step(tmp_path: P
         assert cancel_called.is_set(), "Stop did not cancel phone AI generator"
         assert not tool_ran.is_set(), "Tool ran even though Stop was pressed"
 
-        # Also verify a pending TaskPlan step is blocked if Stop was pressed
+        # Also verify a pending TaskPlan step is blocked if its cancel_event was set by Stop
         step_ran = threading.Event()
         ctrl._tools._tools["list_reminders"].handler = lambda **kw: (step_ran.set(), "ok")[1]
         plan = TaskPlan(goal="Blocked plan", steps=[PlanStep(id=1, description="Step 1", tool_name="list_reminders")])
         done = threading.Event()
         plan_res: dict[str, str] = {}
-        ctrl._task_engine.cancel()
-        ctrl.run_task_plan(plan, step_args=[{}], origin="approved_phone", on_complete=lambda m: (plan_res.setdefault("msg", m), done.set()))
+        plan_cancel = threading.Event()
+        plan_cancel.set()
+        ctrl.run_task_plan(
+            plan,
+            step_args=[{}],
+            origin="approved_phone",
+            on_complete=lambda m: (plan_res.setdefault("msg", m), done.set()),
+            cancel_event=plan_cancel,
+        )
         assert done.wait(timeout=2.0)
         assert not step_ran.is_set(), "Plan step ran despite prior Stop"
     finally:
