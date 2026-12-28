@@ -324,7 +324,9 @@ fun TasksRemindersTab(device: PairedDeviceConfig, api: AnkaApiClient, store: Sec
     var tasksText by remember { mutableStateOf("Loading...") }
     var remindersText by remember { mutableStateOf("Loading...") }
     var newTask by remember { mutableStateOf("") }
-    var newReminder by remember { mutableStateOf("") }
+    var completeId by remember { mutableStateOf("") }
+    var newReminderMsg by remember { mutableStateOf("") }
+    var newReminderDue by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
@@ -346,17 +348,35 @@ fun TasksRemindersTab(device: PairedDeviceConfig, api: AnkaApiClient, store: Sec
             Button(enabled = newTask.isNotBlank(), onClick = {
                 val t = newTask.trim(); newTask = ""
                 scope.launch {
-                    api.sendCommand(device, store, "add task $t").onSuccess { feedback = it; reload() }
+                    api.addTask(device, store, t)
+                        .onSuccess { feedback = it; reload() }
+                        .onFailure { feedback = it.message ?: "Failed" }
                 }
             }) { Text("Add") }
         }
         Spacer(Modifier.height(6.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(value = newReminder, onValueChange = { newReminder = it }, label = { Text("Reminder (e.g. Call at 2026-12-28T09:00:00)") }, modifier = Modifier.weight(1f))
-            Button(enabled = newReminder.isNotBlank(), onClick = {
-                val r = newReminder.trim(); newReminder = ""
+            OutlinedTextField(value = completeId, onValueChange = { completeId = it }, label = { Text("Complete task #ID") }, modifier = Modifier.weight(1f))
+            Button(enabled = completeId.trim().toIntOrNull() != null, onClick = {
+                val tid = completeId.trim().toInt(); completeId = ""
                 scope.launch {
-                    api.sendCommand(device, store, "remind me $r").onSuccess { feedback = it; reload() }
+                    api.completeTask(device, store, tid)
+                        .onSuccess { feedback = it; reload() }
+                        .onFailure { feedback = it.message ?: "Failed" }
+                }
+            }) { Text("Done") }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(value = newReminderMsg, onValueChange = { newReminderMsg = it }, label = { Text("Reminder text") }, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = newReminderDue, onValueChange = { newReminderDue = it }, label = { Text("YYYY-MM-DDTHH:MM:SS") }, modifier = Modifier.weight(1f))
+            Button(enabled = newReminderMsg.isNotBlank() && newReminderDue.isNotBlank(), onClick = {
+                val m = newReminderMsg.trim(); val d = newReminderDue.trim()
+                newReminderMsg = ""; newReminderDue = ""
+                scope.launch {
+                    api.addReminder(device, store, m, d)
+                        .onSuccess { feedback = it; reload() }
+                        .onFailure { feedback = it.message ?: "Failed" }
                 }
             }) { Text("Add") }
         }

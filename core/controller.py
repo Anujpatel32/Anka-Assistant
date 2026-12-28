@@ -9,6 +9,8 @@ import time
 import uuid
 import webbrowser
 
+from typing import Callable
+
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QMessageBox
@@ -144,12 +146,15 @@ class AnkaController(QObject):
         self._pairing_mgr = DevicePairingManager()
         self._mobile_server = MobileServerManager(
             bridge=MobileBridge(
-                on_command=self._mobile_command.emit,
+                on_command=self.execute_mobile_command,
                 on_control=self._mobile_control.emit,
                 get_status=lambda: {"state": self.orb.state.value},
                 on_mobile_chat=self.handle_phone_chat,
-                on_list_tasks=lambda: self._tools.execute("list_tasks", origin="remote"),
-                on_list_reminders=lambda: self._tools.execute("list_reminders", origin="remote"),
+                on_list_tasks=lambda: self._tools.execute("list_tasks", origin="approved_phone"),
+                on_list_reminders=lambda: self._tools.execute("list_reminders", origin="approved_phone"),
+                on_add_task=lambda title, prio: self._tools.execute("add_task", origin="approved_phone", title=title, priority=prio),
+                on_complete_task=lambda tid: self._tools.execute("complete_task", origin="approved_phone", todo_id=tid),
+                on_add_reminder=lambda msg, due: self._tools.execute("add_reminder", origin="approved_phone", message=msg, due_at=due),
             ),
             pairing_manager=self._pairing_mgr,
         )
@@ -158,6 +163,8 @@ class AnkaController(QObject):
             self._mobile_server.start(host=host, port=cfg.mobile.port)
         self._last_external_hwnd: int = 0
         self._request_lock = threading.Lock()
+        self._pc_busy = threading.Event()
+        self._phone_cmd_lock = threading.Lock()
         self._last_request_text: str = ""
         self._last_request_ts: float = 0.0
         self._pending_confirmation: dict | None = None
@@ -169,6 +176,11 @@ class AnkaController(QObject):
         provider = self._build_ai_provider()
         self._generator = ResponseGenerator(config_manager=self._cm, provider=provider)
         self._phone_generator = ResponseGenerator(
+            config_manager=self._cm,
+            provider=provider,
+            context=ConversationContext(max_turns=10),
+        )
+        self._phone_control_generator = ResponseGenerator(
             config_manager=self._cm,
             provider=provider,
             context=ConversationContext(max_turns=10),
@@ -322,6 +334,8 @@ class AnkaController(QObject):
         provider = self._build_ai_provider()
         self._generator.set_provider(provider)
         self._phone_generator.set_provider(provider)
+        if hasattr(self, "_phone_control_generator"):
+            self._phone_control_generator.set_provider(provider)
         self._voice.apply_config()
         self.orb.set_always_on_top(cfg.ui.always_on_top)
         self._mobile_server.stop()
@@ -397,25 +411,57 @@ class AnkaController(QObject):
             ),
         )
 
+    def execute_mobile_command(self, text: str, timeout_seconds: float = 25.0) -> str:
+        """Run a PC Control command from the paired phone in its own context and return the real result."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return "Command cannot be empty."
+        if self._pc_busy.is_set() or not self._phone_cmd_lock.acquire(blocking=False):
+            return "ANKA is currently busy with another command. Please try again shortly."
+
+        done = threading.Event()
+        result_box: dict[str, str] = {}
+
+        def _on_done(msg: str) -> None:
+            result_box["text"] = msg
+            done.set()
+
+        try:
+            self.handle_user_message(cleaned, origin="approved_phone", on_complete=_on_done)
+            if not done.wait(timeout=timeout_seconds):
+                return "Timed out waiting for response (still running or unknown status)."
+            return result_box.get("text", "Command completed.")
+        finally:
+            self._phone_cmd_lock.release()
+
     def handle_mobile_command(self, text: str) -> None:
         """Handle a command originating from the Keystore-approved mobile companion."""
         self.handle_user_message(text, origin="approved_phone")
 
-    def handle_user_message(self, text: str, origin: str = "local") -> None:
+    def handle_user_message(
+        self,
+        text: str,
+        origin: str = "local",
+        on_complete: Callable[[str], None] | None = None,
+    ) -> None:
         resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
         cleaned = text.strip()
         if not cleaned:
+            if on_complete is not None:
+                on_complete("Command cannot be empty.")
             return
         with self._request_lock:
             now = time.monotonic()
-            if cleaned == self._last_request_text and (now - self._last_request_ts) < 1.5:
+            if resolved_origin == "local" and cleaned == self._last_request_text and (now - self._last_request_ts) < 1.5:
                 logger.info("Ignored duplicate rapid user request: %s", cleaned)
                 return
-            self._last_request_text = cleaned
-            self._last_request_ts = now
+            if resolved_origin == "local":
+                self._last_request_text = cleaned
+                self._last_request_ts = now
 
-        self.interrupt_all()
-        self.chat.append_user_message(cleaned)
+        if resolved_origin == "local":
+            self.interrupt_all()
+            self.chat.append_user_message(cleaned)
 
         # Handle conversational yes/no confirmation for pending sensitive actions (local PC only)
         if resolved_origin == "local" and self._pending_confirmation is not None:
@@ -440,33 +486,50 @@ class AnkaController(QObject):
                 return
             self._pending_confirmation = None
 
-        self._state_changed.emit(OrbState.THINKING)
+        if resolved_origin == "local":
+            self._state_changed.emit(OrbState.THINKING)
+            self._pc_busy.set()
 
         request_id = uuid.uuid4().hex[:8]
         executed_calls: set[tuple[str, str]] = set()
 
-        def _worker() -> None:
-            routed = route_direct_command(cleaned)
-            if routed is not None:
-                args = dict(routed.args)
-                if routed.tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
-                    args.setdefault("fallback_hwnd", self._last_external_hwnd)
-                self._execute_tool_dict(
-                    routed.tool_name,
-                    args,
-                    request_id=request_id,
-                    executed_calls=executed_calls,
-                    origin=resolved_origin,
-                )
-                return
+        def _finish(msg: str) -> None:
+            if on_complete is not None:
+                on_complete(msg)
+            else:
+                self._stream_finished.emit(msg)
 
+        def _fail(msg: str) -> None:
+            if on_complete is not None:
+                on_complete(f"Error: {msg}")
+            else:
+                self._stream_error.emit(msg)
+
+        def _worker() -> None:
             try:
+                routed = route_direct_command(cleaned)
+                if routed is not None:
+                    args = dict(routed.args)
+                    if routed.tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
+                        args.setdefault("fallback_hwnd", self._last_external_hwnd)
+                    self._execute_tool_dict(
+                        routed.tool_name,
+                        args,
+                        request_id=request_id,
+                        executed_calls=executed_calls,
+                        origin=resolved_origin,
+                        on_complete=on_complete,
+                    )
+                    return
+
                 if resolved_origin == "local":
                     app_ctx = self._context_mgr.build_context_for_query(cleaned)
                     mem_ctx = self._memory_mgr.build_memory_context(cleaned)
+                    gen = self._generator
                 else:
                     app_ctx = ""
                     mem_ctx = ""
+                    gen = self._phone_control_generator
                 tool_docs = self._tool_docs
                 extra_parts = [
                     f"Available PC tools:\n{tool_docs}\n"
@@ -482,6 +545,8 @@ class AnkaController(QObject):
                 streaming_to_ui = {"active": False}
 
                 def _on_chunk(chunk: str) -> None:
+                    if on_complete is not None:
+                        return
                     if streaming_to_ui["active"]:
                         self._stream_chunk.emit(chunk)
                         return
@@ -494,18 +559,18 @@ class AnkaController(QObject):
                         self._stream_chunk.emit("".join(buffered))
                         buffered.clear()
 
-                reply = self._generator.generate_stream(
+                reply = gen.generate_stream(
                     user_text=cleaned,
                     on_chunk=_on_chunk,
                     extra_context="\n\n".join(extra_parts),
                 )
                 plan_match = _TASK_PLAN_RE.search(reply)
                 if plan_match:
-                    self._dispatch_task_plan_json(plan_match.group(1).strip(), origin=resolved_origin)
+                    self._dispatch_task_plan_json(plan_match.group(1).strip(), origin=resolved_origin, on_complete=on_complete)
                     return
                 all_calls = re.findall(r"\[?\[TOOL_CALL\]\]?\s*(\{.*?\})\s*(?:\[?\[/TOOL_CALL\]?\]?|$)", reply, re.DOTALL)
                 if len(all_calls) > 1:
-                    self._dispatch_multi_tool_calls(cleaned, all_calls, origin=resolved_origin)
+                    self._dispatch_multi_tool_calls(cleaned, all_calls, origin=resolved_origin, on_complete=on_complete)
                     return
                 match = _TOOL_CALL_RE.search(reply)
                 if match:
@@ -514,20 +579,24 @@ class AnkaController(QObject):
                         request_id=request_id,
                         executed_calls=executed_calls,
                         origin=resolved_origin,
+                        on_complete=on_complete,
                     )
                     return
-                if buffered and not streaming_to_ui["active"]:
+                if on_complete is None and buffered and not streaming_to_ui["active"]:
                     self._stream_started.emit()
                     self._stream_chunk.emit("".join(buffered))
                 if not reply.strip():
-                    self._stream_error.emit("AI returned an empty response. Please try again.")
+                    _fail("AI returned an empty response. Please try again.")
                     return
-                self._stream_finished.emit(reply)
+                _finish(reply)
             except AIProviderError as exc:
-                self._stream_error.emit(str(exc))
+                _fail(str(exc))
             except Exception as exc:
                 logger.exception("Unexpected AI error")
-                self._stream_error.emit(f"Unexpected error: {exc}")
+                _fail(f"Unexpected error: {exc}")
+            finally:
+                if resolved_origin == "local":
+                    self._pc_busy.clear()
 
         threading.Thread(target=_worker, name=f"ANKA-AI-{request_id}", daemon=True).start()
 
@@ -539,8 +608,22 @@ class AnkaController(QObject):
         request_id: str = "",
         executed_calls: set[tuple[str, str]] | None = None,
         origin: str = "remote",
+        on_complete: Callable[[str], None] | None = None,
     ) -> None:
         resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
+
+        def _finish(msg: str) -> None:
+            if on_complete is not None:
+                on_complete(msg)
+            else:
+                self._stream_finished.emit(msg)
+
+        def _fail(msg: str) -> None:
+            if on_complete is not None:
+                on_complete(f"Error: {msg}")
+            else:
+                self._stream_error.emit(msg)
+
         if executed_calls is None:
             executed_calls = set()
         sig_key = (tool_name, json.dumps(args, sort_keys=True, default=str))
@@ -549,14 +632,15 @@ class AnkaController(QObject):
             return
         executed_calls.add(sig_key)
 
-        self._state_changed.emit(OrbState.EXECUTING)
+        if on_complete is None:
+            self._state_changed.emit(OrbState.EXECUTING)
         try:
             if tool_name == "send_whatsapp":
                 recipient = str(args.get("recipient", "")).strip()
                 message = str(args.get("message", "")).strip()
                 ok, prep_msg = prepare_whatsapp_message(recipient, message)
                 if not ok:
-                    self._stream_finished.emit(prep_msg)
+                    _finish(prep_msg)
                     return
                 req = ActionRequest(
                     action_name="send_whatsapp",
@@ -568,15 +652,16 @@ class AnkaController(QObject):
                 if not self._permissions.authorize(req):
                     cancel_whatsapp_draft()
                     if resolved_origin != "local":
-                        self._stream_finished.emit(
+                        _finish(
                             f"Action '{tool_name}' requires local confirmation at the PC and cannot be approved from the phone."
                         )
                     else:
-                        self._stream_finished.emit("WhatsApp message cancelled.")
+                        _finish("WhatsApp message cancelled.")
                     return
                 res = confirm_send_whatsapp()
-                self._generator.context.add_assistant_message(res)
-                self._stream_finished.emit(res)
+                gen = self._phone_control_generator if on_complete is not None else self._generator
+                gen.context.add_assistant_message(res)
+                _finish(res)
                 return
 
             if tool_name in ("manage_window", "click_ui_element", "browser_tab_action", "mouse_scroll"):
@@ -595,8 +680,10 @@ class AnkaController(QObject):
                 )
             else:
                 res_text = str(res)
-            self._generator.context.add_assistant_message(f"[Executed {tool_name}]: {res_text[:500]}")
-            self._system_note.emit(f"[{request_id}:{tool_name}] {res_text}")
+            gen = self._phone_control_generator if on_complete is not None else self._generator
+            gen.context.add_assistant_message(f"[Executed {tool_name}]: {res_text[:500]}")
+            if on_complete is None:
+                self._system_note.emit(f"[{request_id}:{tool_name}] {res_text}")
 
             if depth < 2 and tool_name in (
                 "list_windows",
@@ -614,13 +701,14 @@ class AnkaController(QObject):
                 "list_reminders",
                 "task_history",
             ):
-                self._state_changed.emit(OrbState.THINKING)
-                follow_up = self._generator.generate_stream(
+                if on_complete is None:
+                    self._state_changed.emit(OrbState.THINKING)
+                follow_up = gen.generate_stream(
                     user_text=(
                         f"Tool '{tool_name}' returned:\n{res_text[:2500]}\n"
                         f"Summarize the actual result concisely for the user. Do not call '{tool_name}' again."
                     ),
-                    on_chunk=lambda c: self._stream_chunk.emit(c),
+                    on_chunk=(lambda _c: None) if on_complete is not None else (lambda c: self._stream_chunk.emit(c)),
                     extra_context=f"Available PC tools:\n{self._tool_docs}\nOnly emit [[TOOL_CALL]] if a different follow-up action is strictly needed.",
                 )
                 m2 = _TOOL_CALL_RE.search(follow_up)
@@ -631,21 +719,27 @@ class AnkaController(QObject):
                         request_id=request_id,
                         executed_calls=executed_calls,
                         origin=resolved_origin,
+                        on_complete=on_complete,
                     )
                     return
-                self._stream_finished.emit(follow_up)
+                _finish(follow_up)
                 return
 
-            self._stream_finished.emit(res_text if len(res_text) < 220 else f"Done running {tool_name}.")
+            _finish(res_text if len(res_text) < 220 else f"Done running {tool_name}.")
         except GmailCredentialsMissingError:
-            webbrowser.open(GOOGLE_CLOUD_OAUTH_CLIENTS_URL)
+            if on_complete is None:
+                webbrowser.open(GOOGLE_CLOUD_OAUTH_CLIENTS_URL)
             msg = (
                 "Your Gmail account is not connected yet. Please complete Google authorization to continue. "
                 "Download your Desktop App OAuth client JSON from Google Cloud Console and save it as data/gmail_credentials.json."
             )
-            self._system_note.emit(msg)
-            self._stream_finished.emit(msg)
+            if on_complete is None:
+                self._system_note.emit(msg)
+            _finish(msg)
         except GmailNotConnectedError:
+            if on_complete is not None:
+                _finish("Your Gmail account is not connected yet. Please complete Google authorization on the PC.")
+                return
             ok, auth_msg = authenticate_gmail(open_console_if_missing=False)
             if ok:
                 # Retry once after successful OAuth
@@ -657,23 +751,27 @@ class AnkaController(QObject):
                     request_id=request_id,
                     executed_calls=executed_calls,
                     origin=resolved_origin,
+                    on_complete=on_complete,
                 )
                 return
             msg = f"Your Gmail account is not connected yet. Please complete Google authorization to continue. ({auth_msg})"
             self._system_note.emit(msg)
-            self._stream_finished.emit(msg)
+            _finish(msg)
         except PermissionError as exc:
-            self._generator.context.add_assistant_message(f"[Tool {tool_name} cancelled]: {exc}")
+            gen = self._phone_control_generator if on_complete is not None else self._generator
+            gen.context.add_assistant_message(f"[Tool {tool_name} cancelled]: {exc}")
             if resolved_origin != "local":
                 msg = f"Action '{tool_name}' requires local confirmation at the PC and cannot be approved from the phone."
-                self._system_note.emit(msg)
-                self._stream_finished.emit(msg)
+                if on_complete is None:
+                    self._system_note.emit(msg)
+                _finish(msg)
             else:
                 self._system_note.emit(f"Action cancelled: {exc}")
-                self._stream_finished.emit("Action cancelled because permission was not granted.")
+                _finish("Action cancelled because permission was not granted.")
         except Exception as exc:
-            self._generator.context.add_assistant_message(f"[Tool {tool_name} failed]: {exc}")
-            self._stream_error.emit(f"Tool execution failed: {exc}")
+            gen = self._phone_control_generator if on_complete is not None else self._generator
+            gen.context.add_assistant_message(f"[Tool {tool_name} failed]: {exc}")
+            _fail(f"Tool execution failed: {exc}")
 
     def _execute_confirmed_pending(self, pending: dict) -> None:
         self._state_changed.emit(OrbState.EXECUTING)
@@ -703,6 +801,7 @@ class AnkaController(QObject):
         request_id: str = "",
         executed_calls: set[tuple[str, str]] | None = None,
         origin: str = "remote",
+        on_complete: Callable[[str], None] | None = None,
     ) -> None:
         try:
             payload = _parse_tool_json(raw_json)
@@ -717,9 +816,13 @@ class AnkaController(QObject):
                 request_id=request_id,
                 executed_calls=executed_calls,
                 origin=origin,
+                on_complete=on_complete,
             )
         except Exception as exc:
-            self._stream_error.emit(f"Tool execution failed: {exc}")
+            if on_complete is not None:
+                on_complete(f"Error: Tool execution failed: {exc}")
+            else:
+                self._stream_error.emit(f"Tool execution failed: {exc}")
 
     def _on_ai_finished(self, reply: str) -> None:
         self.chat.end_assistant_message()
@@ -743,7 +846,12 @@ class AnkaController(QObject):
         self.interrupt_all()
         self._system_note.emit("Task stopped by user.")
 
-    def _dispatch_task_plan_json(self, raw_json: str, origin: str = "remote") -> None:
+    def _dispatch_task_plan_json(
+        self,
+        raw_json: str,
+        origin: str = "remote",
+        on_complete: Callable[[str], None] | None = None,
+    ) -> None:
         try:
             payload = _parse_tool_json(raw_json)
             goal = str(payload.get("goal") or "Multi-step task")
@@ -759,13 +867,27 @@ class AnkaController(QObject):
                 steps.append(PlanStep(id=idx, description=desc, tool_name=tname))
                 step_args.append(dict(args))
             if not steps:
-                self._stream_error.emit("Task plan had no executable steps.")
+                msg = "Task plan had no executable steps."
+                if on_complete is not None:
+                    on_complete(f"Error: {msg}")
+                else:
+                    self._stream_error.emit(msg)
                 return
-            self.run_task_plan(TaskPlan(goal=goal, steps=steps), step_args=step_args, origin=origin)
+            self.run_task_plan(TaskPlan(goal=goal, steps=steps), step_args=step_args, origin=origin, on_complete=on_complete)
         except Exception as exc:
-            self._stream_error.emit(f"Failed to parse task plan: {exc}")
+            msg = f"Failed to parse task plan: {exc}"
+            if on_complete is not None:
+                on_complete(f"Error: {msg}")
+            else:
+                self._stream_error.emit(msg)
 
-    def _dispatch_multi_tool_calls(self, goal: str, raw_calls: list[str], origin: str = "remote") -> None:
+    def _dispatch_multi_tool_calls(
+        self,
+        goal: str,
+        raw_calls: list[str],
+        origin: str = "remote",
+        on_complete: Callable[[str], None] | None = None,
+    ) -> None:
         try:
             steps: list[PlanStep] = []
             step_args: list[dict] = []
@@ -775,19 +897,31 @@ class AnkaController(QObject):
                 args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
                 steps.append(PlanStep(id=idx, description=f"Run {tname}", tool_name=tname))
                 step_args.append(dict(args))
-            self.run_task_plan(TaskPlan(goal=goal[:60], steps=steps), step_args=step_args, origin=origin)
+            self.run_task_plan(TaskPlan(goal=goal[:60], steps=steps), step_args=step_args, origin=origin, on_complete=on_complete)
         except Exception as exc:
-            self._stream_error.emit(f"Failed to parse multi-step tools: {exc}")
+            msg = f"Failed to parse multi-step tools: {exc}"
+            if on_complete is not None:
+                on_complete(f"Error: {msg}")
+            else:
+                self._stream_error.emit(msg)
 
-    def run_task_plan(self, plan: TaskPlan, step_args: list[dict] | None = None, origin: str = "local") -> None:
+    def run_task_plan(
+        self,
+        plan: TaskPlan,
+        step_args: list[dict] | None = None,
+        origin: str = "local",
+        on_complete: Callable[[str], None] | None = None,
+    ) -> None:
         """Display all planned steps before execution, track progress, and allow Stop."""
         resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
-        self._task_plan_started.emit(plan.goal, [s.description for s in plan.steps])
-        self._state_changed.emit(OrbState.EXECUTING)
+        if on_complete is None:
+            self._task_plan_started.emit(plan.goal, [s.description for s in plan.steps])
+            self._state_changed.emit(OrbState.EXECUTING)
 
         def _worker() -> None:
             def _on_prog(step: PlanStep) -> None:
-                self._task_step_updated.emit(step.id - 1, step.status.value)
+                if on_complete is None:
+                    self._task_step_updated.emit(step.id - 1, step.status.value)
 
             report = self._task_engine.execute_plan(
                 plan,
@@ -795,8 +929,14 @@ class AnkaController(QObject):
                 on_progress=_on_prog,
                 origin=resolved_origin,
             )
-            self._task_plan_finished.emit(report.status)
-            if report.status == "cancelled" and resolved_origin != "local":
+            if on_complete is None:
+                self._task_plan_finished.emit(report.status)
+            summary = f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps)."
+            if report.step_results:
+                summary += "\n" + "\n".join(report.step_results)
+            if on_complete is not None:
+                on_complete(summary)
+            elif report.status == "cancelled" and resolved_origin != "local":
                 self._stream_finished.emit(
                     f"Task '{report.goal}' was cancelled: remote phone commands cannot run actions that require local PC confirmation."
                 )

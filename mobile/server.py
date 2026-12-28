@@ -27,10 +27,27 @@ class MobileBridge:
     on_mobile_chat: Callable[[str], str] | None = None
     on_list_tasks: Callable[[], str] | None = None
     on_list_reminders: Callable[[], str] | None = None
+    on_add_task: Callable[[str, str], str] | None = None
+    on_complete_task: Callable[[int], str] | None = None
+    on_add_reminder: Callable[[str, str], str] | None = None
 
 
 class CommandPayload(BaseModel):
     command: str
+
+
+class TaskAddPayload(BaseModel):
+    title: str
+    priority: str = "normal"
+
+
+class TaskCompletePayload(BaseModel):
+    todo_id: int
+
+
+class ReminderAddPayload(BaseModel):
+    message: str
+    due_at: str
 
 
 class ControlPayload(BaseModel):
@@ -178,13 +195,44 @@ def create_mobile_app(
         out = bridge.on_list_reminders() if bridge.on_list_reminders else "Reminders unavailable."
         return {"reminders": out}
 
+    @app.post("/tasks/add", dependencies=[Depends(_verify_session)])
+    def post_add_task(payload: TaskAddPayload) -> dict[str, str]:
+        if bridge.on_add_task is None:
+            raise HTTPException(status_code=501, detail="Task tool unavailable")
+        try:
+            out = bridge.on_add_task(payload.title, payload.priority)
+            return {"result": out}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/tasks/complete", dependencies=[Depends(_verify_session)])
+    def post_complete_task(payload: TaskCompletePayload) -> dict[str, str]:
+        if bridge.on_complete_task is None:
+            raise HTTPException(status_code=501, detail="Task tool unavailable")
+        try:
+            out = bridge.on_complete_task(payload.todo_id)
+            return {"result": out}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/reminders/add", dependencies=[Depends(_verify_session)])
+    def post_add_reminder(payload: ReminderAddPayload) -> dict[str, str]:
+        if bridge.on_add_reminder is None:
+            raise HTTPException(status_code=501, detail="Reminder tool unavailable")
+        try:
+            out = bridge.on_add_reminder(payload.message, payload.due_at)
+            return {"result": out}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.post("/command", dependencies=[Depends(_verify_session)])
     def post_command(payload: CommandPayload) -> dict[str, str]:
         cmd = payload.command.strip()
         if not cmd:
             raise HTTPException(status_code=400, detail="Command cannot be empty")
         result = bridge.on_command(cmd)
-        return {"status": "accepted", "command": cmd, "result": str(result or "")}
+        text = str(result or "").strip() or "Command completed."
+        return {"status": "ok", "command": cmd, "result": text}
 
     @app.post("/chat", dependencies=[Depends(_verify_session)])
     def post_mobile_chat(payload: CommandPayload) -> dict[str, str]:
