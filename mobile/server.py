@@ -23,7 +23,7 @@ ALLOWLISTED_CONTROLS = ("pause", "resume", "stop")
 @dataclass
 class MobileBridge:
     on_command: Callable[[str], str | None]
-    on_control: Callable[[str], None]
+    on_control: Callable[[str], Any]
     get_status: Callable[[], dict[str, Any]]
     on_mobile_chat: Callable[[str], str] | None = None
     on_list_tasks: Callable[[], str] | None = None
@@ -178,6 +178,8 @@ def create_mobile_app(
             "status": "running",
             "app": "ANKA",
             "state": st.get("state", "idle"),
+            "task_running": bool(st.get("task_running", False)),
+            "active_task_goal": str(st.get("active_task_goal", "")),
             "device_name": dev.device_name if dev else "",
             "allowlisted_controls": list(ALLOWLISTED_CONTROLS),
             **details,
@@ -246,12 +248,19 @@ def create_mobile_app(
         return {"reply": reply}
 
     @app.post("/control", dependencies=[Depends(_verify_session)])
-    def post_control(payload: ControlPayload) -> dict[str, str]:
+    def post_control(payload: ControlPayload) -> dict[str, Any]:
         act = payload.action.strip().lower()
         if act not in ALLOWLISTED_CONTROLS:
             raise HTTPException(status_code=400, detail="Control action not in server allowlist")
-        bridge.on_control(act)
-        return {"status": "ok", "action": act}
+        res = bridge.on_control(act)
+        if isinstance(res, dict):
+            return {
+                "status": "ok",
+                "action": act,
+                "message": str(res.get("message", f"Control '{act}' sent.")),
+                "completed_steps": list(res.get("completed_steps") or []),
+            }
+        return {"status": "ok", "action": act, "message": str(res or f"Control '{act}' sent."), "completed_steps": []}
 
     @app.websocket("/ws")
     async def websocket_endpoint(
