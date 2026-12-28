@@ -9,10 +9,11 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from core.resources import get_pc_status_details
+from mobile.file_transfer import MAX_FILE_BYTES, FileTransferManager
 from mobile.pairing import DevicePairingManager
 
 logger = logging.getLogger("anka.mobile.server")
@@ -32,6 +33,7 @@ class MobileBridge:
     on_complete_task: Callable[[int], str] | None = None
     on_add_reminder: Callable[[str, str], str] | None = None
     on_action_history: Callable[[int], list[dict[str, Any]]] | None = None
+    file_transfer: FileTransferManager | None = None
 
 
 class CommandPayload(BaseModel):
@@ -195,6 +197,67 @@ def create_mobile_app(
     def get_action_history(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
         entries = bridge.on_action_history(limit) if bridge.on_action_history else []
         return {"entries": entries}
+
+    @app.get("/files/list", dependencies=[Depends(_verify_session)])
+    def get_files_list() -> dict[str, Any]:
+        if bridge.file_transfer is None or not bridge.file_transfer.is_enabled():
+            return {
+                "enabled": False,
+                "files": [],
+                "max_bytes": MAX_FILE_BYTES,
+                "message": "File transfer is disabled until you choose a folder on the PC.",
+            }
+        return {
+            "enabled": True,
+            "files": bridge.file_transfer.list_files(),
+            "max_bytes": MAX_FILE_BYTES,
+        }
+
+    @app.post("/files/upload", dependencies=[Depends(_verify_session)])
+    async def post_files_upload(request: Request, name: str = Query(..., min_length=1)) -> dict[str, Any]:
+        if bridge.file_transfer is None or not bridge.file_transfer.is_enabled():
+            raise HTTPException(
+                status_code=403,
+                detail="File transfer is disabled until you choose a folder on the PC.",
+            )
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > MAX_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="File exceeds the 100 MB limit.")
+        data = await request.body()
+        if len(data) > MAX_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="File exceeds the 100 MB limit.")
+        try:
+            saved = bridge.file_transfer.save_uploaded_file(name, data)
+            return {"status": "ok", "file": saved}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/files/download", dependencies=[Depends(_verify_session)])
+    def get_files_download(name: str = Query(..., min_length=1)) -> Response:
+        if bridge.file_transfer is None or not bridge.file_transfer.is_enabled():
+            raise HTTPException(
+                status_code=403,
+                detail="File transfer is disabled until you choose a folder on the PC.",
+            )
+        try:
+            safe_name, data = bridge.file_transfer.read_download_file(name)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            msg = str(exc)
+            code = 413 if "exceeds the" in msg else 400
+            raise HTTPException(status_code=code, detail=msg)
+        return Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
 
     @app.get("/tasks", dependencies=[Depends(_verify_session)])
     def get_tasks() -> dict[str, str]:

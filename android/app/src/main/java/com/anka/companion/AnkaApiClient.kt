@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class TopAppUsage(
@@ -48,6 +49,18 @@ data class ActionHistoryItem(
     val origin: String,
     val approved: Boolean,
     val summary: String,
+)
+
+data class PcFileItem(
+    val name: String,
+    val sizeBytes: Long,
+)
+
+data class PcFileListResponse(
+    val enabled: Boolean,
+    val files: List<PcFileItem>,
+    val maxBytes: Long = 100L * 1024L * 1024L,
+    val message: String = "",
 )
 
 class AnkaApiClient {
@@ -445,6 +458,97 @@ class AnkaApiClient {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    suspend fun fetchFiles(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+    ): Result<PcFileListResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/files/list")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .get()
+                    .build()
+            }
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("files")
+            val files = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        add(
+                            PcFileItem(
+                                name = item.optString("name", ""),
+                                sizeBytes = item.optLong("size_bytes", 0L),
+                            ),
+                        )
+                    }
+                }
+            }
+            PcFileListResponse(
+                enabled = obj.optBoolean("enabled", false),
+                files = files,
+                maxBytes = obj.optLong("max_bytes", 100L * 1024L * 1024L),
+                message = obj.optString("message", ""),
+            )
+        }
+    }
+
+    suspend fun uploadFile(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        filename: String,
+        bytes: ByteArray,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val maxBytes = 100L * 1024L * 1024L
+            if (bytes.size.toLong() > maxBytes) {
+                throw IllegalArgumentException("File exceeds the 100 MB limit.")
+            }
+            val encodedName = URLEncoder.encode(filename, "UTF-8")
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/files/upload?name=$encodedName")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .post(bytes.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+            val obj = JSONObject(raw)
+            val saved = obj.optJSONObject("file")?.optString("name", filename) ?: filename
+            "Sent '$saved' to PC."
+        }
+    }
+
+    suspend fun downloadFile(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        filename: String,
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encodedName = URLEncoder.encode(filename, "UTF-8")
+            val tok = obtainSessionSync(dev, store)
+            val req = Request.Builder()
+                .url("${dev.baseUrl}/files/download?name=$encodedName")
+                .header("Authorization", "Bearer $tok")
+                .header("X-Device-Id", dev.deviceId)
+                .get()
+                .build()
+            commandHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403) store.clearSession()
+                    throw RuntimeException("HTTP ${resp.code}: download rejected.")
+                }
+                val data = resp.body?.bytes() ?: ByteArray(0)
+                if (data.size.toLong() > 100L * 1024L * 1024L) {
+                    throw IllegalArgumentException("File exceeds the 100 MB limit.")
+                }
+                data
             }
         }
     }

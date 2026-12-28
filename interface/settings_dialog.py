@@ -426,9 +426,29 @@ class SettingsDialog(QDialog):
         layout.addLayout(qr_row)
         layout.addWidget(self._lbl_phone_status)
         layout.addLayout(action_row)
+
+        transfer_row = QHBoxLayout()
+        transfer_row.addWidget(QLabel("File Transfer Folder:"))
+        self._file_transfer_folder = QLineEdit()
+        self._file_transfer_folder.setReadOnly(True)
+        self._file_transfer_folder.setPlaceholderText("Disabled until a folder is chosen")
+        btn_choose_transfer = QPushButton("Choose...")
+        btn_choose_transfer.clicked.connect(self._choose_transfer_folder)
+        btn_clear_transfer = QPushButton("Clear")
+        btn_clear_transfer.clicked.connect(lambda: self._file_transfer_folder.setText(""))
+        transfer_row.addWidget(self._file_transfer_folder, stretch=1)
+        transfer_row.addWidget(btn_choose_transfer)
+        transfer_row.addWidget(btn_clear_transfer)
+        layout.addLayout(transfer_row)
+
         layout.addStretch()
         self._refresh_phone_connection()
         return w
+
+    def _choose_transfer_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select Phone File Transfer Folder")
+        if folder:
+            self._file_transfer_folder.setText(folder)
 
     def _refresh_gmail_status_label(self) -> None:
         if is_gmail_configured():
@@ -708,6 +728,7 @@ class SettingsDialog(QDialog):
         self._mobile_lan.setChecked(cfg.mobile.bind_lan)
         self._mobile_port.setValue(cfg.mobile.port)
         self._mobile_remote_url.setText(cfg.mobile.remote_url)
+        self._file_transfer_folder.setText(cfg.mobile.file_transfer_folder)
         self._refresh_phone_connection()
 
     def _test_ai_connection(self) -> None:
@@ -929,6 +950,7 @@ class SettingsDialog(QDialog):
             bind_lan=self._mobile_lan.isChecked(),
             port=self._mobile_port.value(),
             remote_url=self._mobile_remote_url.text().strip(),
+            file_transfer_folder=self._file_transfer_folder.text().strip(),
         )
         _set_windows_startup(self._start_windows.isChecked())
         self.settings_saved.emit()
