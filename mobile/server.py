@@ -451,7 +451,10 @@ class MobileServerManager:
     def stop(self) -> None:
         if self._server is not None:
             self._server.should_exit = True
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
         self._server = None
+        self._thread = None
 
     def broadcast_message(self, text: str) -> None:
         self._app.state.record_alert(text)
