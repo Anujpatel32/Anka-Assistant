@@ -28,6 +28,14 @@ class AnkaApiClient {
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    // Longer than the PC server's 25s command timeout; never auto-retries commands.
+    private val commandHttp = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     private fun ensureTailscaleHttps(baseUrl: String) {
@@ -219,19 +227,88 @@ class AnkaApiClient {
             }
         }
 
+    suspend fun addTask(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        title: String,
+        priority: String = "normal",
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().put("title", title).put("priority", priority).toString()
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/tasks/add")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            JSONObject(raw).optString("result", "Task added.")
+        }
+    }
+
+    suspend fun completeTask(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        todoId: Int,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().put("todo_id", todoId).toString()
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/tasks/complete")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            JSONObject(raw).optString("result", "Task completed.")
+        }
+    }
+
+    suspend fun addReminder(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        message: String,
+        dueAt: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().put("message", message).put("due_at", dueAt).toString()
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/reminders/add")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            JSONObject(raw).optString("result", "Reminder added.")
+        }
+    }
+
     suspend fun sendCommand(dev: PairedDeviceConfig, store: SecureTokenStore, command: String): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val tok = obtainSessionSync(dev, store)
                 val body = JSONObject().put("command", command).toString()
-                val raw = executeAuthed(dev, store) { tok ->
-                    Request.Builder()
-                        .url("${dev.baseUrl}/command")
-                        .header("Authorization", "Bearer $tok")
-                        .header("X-Device-Id", dev.deviceId)
-                        .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                        .build()
+                val req = Request.Builder()
+                    .url("${dev.baseUrl}/command")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+                try {
+                    commandHttp.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            if (resp.code == 401 || resp.code == 403) store.clearSession()
+                            throw RuntimeException("HTTP ${resp.code}: command rejected.")
+                        }
+                        JSONObject(raw).optString("result", "").ifBlank { "Command completed." }
+                    }
+                } catch (e: java.net.SocketTimeoutException) {
+                    "Timed out waiting for PC (command may still be running or status is unknown)."
                 }
-                JSONObject(raw).optString("result", "").ifBlank { "Sent to PC." }
             }
         }
 
