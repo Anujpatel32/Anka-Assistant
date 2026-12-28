@@ -564,16 +564,24 @@ class AnkaApiClient {
             } else {
                 ""
             }
-            val raw = executeAuthed(dev, store) { tok ->
-                Request.Builder()
-                    .url("${dev.baseUrl}/command/result$q")
-                    .header("Authorization", "Bearer $tok")
-                    .header("X-Device-Id", dev.deviceId)
-                    .get()
-                    .build()
+            val tok = obtainSessionSync(dev, store)
+            val req = Request.Builder()
+                .url("${dev.baseUrl}/command/result$q")
+                .header("Authorization", "Bearer $tok")
+                .header("X-Device-Id", dev.deviceId)
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.code == 404) {
+                    return@runCatching "not_found" to "Command result not found."
+                }
+                if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403) store.clearSession()
+                    throw RuntimeException("HTTP ${resp.code}: failed to fetch command result.")
+                }
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                obj.optString("status", "unknown") to obj.optString("result", "")
             }
-            val obj = JSONObject(raw)
-            obj.optString("status", "unknown") to obj.optString("result", "")
         }
     }
 

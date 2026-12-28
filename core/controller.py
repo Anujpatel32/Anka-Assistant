@@ -562,8 +562,6 @@ class AnkaController(QObject):
             self._pc_busy.set()
 
         self._ensure_sync_state()
-        if getattr(self, "_task_engine", None) is not None:
-            self._task_engine._cancel_event.clear()
         cancel_event = threading.Event()
         if resolved_origin == "local":
             self._active_local_cancel = cancel_event
@@ -1056,6 +1054,8 @@ class AnkaController(QObject):
         if (cancel_event is not None and cancel_event.is_set()) or (
             task_engine is not None and task_engine._cancel_event.is_set()
         ):
+            if task_engine is not None:
+                task_engine._cancel_event.clear()
             if resolved_origin == "local":
                 self._pc_busy.clear()
             msg = f"Task '{plan.goal}' cancelled (0/{len(plan.steps)} steps)."
@@ -1075,6 +1075,8 @@ class AnkaController(QObject):
                 self._stream_error.emit(busy_msg)
             return
 
+        plan_cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self._active_plan_cancel_event = plan_cancel_event
         if resolved_origin == "local":
             self._pc_busy.set()
         if on_complete is None:
@@ -1093,6 +1095,7 @@ class AnkaController(QObject):
                     step_args=step_args,
                     on_progress=_on_prog,
                     origin=resolved_origin,
+                    cancel_event=plan_cancel_event,
                 )
                 if on_complete is None:
                     self._task_plan_finished.emit(report.status)
@@ -1109,6 +1112,7 @@ class AnkaController(QObject):
                     self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
             finally:
                 self._active_task_plan = None
+                self._active_plan_cancel_event = None
                 if resolved_origin == "local":
                     self._pc_busy.clear()
                 self._task_plan_lock.release()

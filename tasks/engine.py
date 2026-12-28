@@ -36,6 +36,7 @@ class TaskEngine:
         self._db_path = db_path
         self._lock = threading.RLock()
         self._cancel_event = threading.Event()
+        self._active_cancel_event: threading.Event | None = None
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -63,6 +64,9 @@ class TaskEngine:
 
     def cancel(self) -> None:
         self._cancel_event.set()
+        active = self._active_cancel_event
+        if active is not None:
+            active.set()
 
     def execute_plan(
         self,
@@ -71,72 +75,81 @@ class TaskEngine:
         max_retries: int = 1,
         on_progress: Callable[[PlanStep], None] | None = None,
         origin: str = "remote",
+        cancel_event: threading.Event | None = None,
     ) -> TaskExecutionReport:
         resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
-        self._cancel_event.clear()
+        if cancel_event is not None:
+            ev = cancel_event
+        else:
+            self._cancel_event.clear()
+            ev = self._cancel_event
+        self._active_cancel_event = ev
         args_list = step_args or [{} for _ in plan.steps]
         results: list[str] = []
         completed = 0
         final_status = "completed"
 
-        for idx, step in enumerate(plan.steps):
-            if self._cancel_event.is_set():
-                step.status = StepStatus.CANCELLED
-                final_status = "cancelled"
-                break
-
-            step.status = StepStatus.RUNNING
-            if on_progress:
-                on_progress(step)
-
-            kwargs = args_list[idx] if idx < len(args_list) else {}
-            last_err = ""
-            succeeded = False
-
-            for attempt in range(max_retries + 1):
-                if self._cancel_event.is_set():
+        try:
+            for idx, step in enumerate(plan.steps):
+                if ev.is_set():
                     step.status = StepStatus.CANCELLED
                     final_status = "cancelled"
                     break
-                try:
-                    if step.tool_name:
-                        target = str(next(iter(kwargs.values()), ""))
-                        out = self._tools.execute(step.tool_name, target=target, origin=resolved_origin, **kwargs)
-                        step.result = (
-                            "\n".join(str(item) for item in out)
-                            if isinstance(out, list)
-                            else str(out)
-                        )
-                    else:
-                        step.result = "Step completed."
-                    step.status = StepStatus.COMPLETED
-                    completed += 1
-                    results.append(f"Step {step.id} ({step.description}): {step.result}")
-                    succeeded = True
-                    break
-                except PermissionError as exc:
-                    step.status = StepStatus.CANCELLED
-                    step.result = str(exc)
-                    results.append(f"Step {step.id} cancelled: {exc}")
-                    final_status = "cancelled"
-                    break
-                except Exception as exc:
-                    last_err = str(exc)
-                    logger.warning("Step %d attempt %d failed: %s", step.id, attempt + 1, exc)
-                    if attempt < max_retries:
-                        time.sleep(0.3)
 
-            if final_status == "cancelled":
-                break
-            if not succeeded:
-                step.status = StepStatus.FAILED
-                step.result = last_err
-                results.append(f"Step {step.id} failed: {last_err}")
-                final_status = "failed"
-                break
+                step.status = StepStatus.RUNNING
+                if on_progress:
+                    on_progress(step)
 
-            if on_progress:
-                on_progress(step)
+                kwargs = args_list[idx] if idx < len(args_list) else {}
+                last_err = ""
+                succeeded = False
+
+                for attempt in range(max_retries + 1):
+                    if ev.is_set():
+                        step.status = StepStatus.CANCELLED
+                        final_status = "cancelled"
+                        break
+                    try:
+                        if step.tool_name:
+                            target = str(next(iter(kwargs.values()), ""))
+                            out = self._tools.execute(step.tool_name, target=target, origin=resolved_origin, **kwargs)
+                            step.result = (
+                                "\n".join(str(item) for item in out)
+                                if isinstance(out, list)
+                                else str(out)
+                            )
+                        else:
+                            step.result = "Step completed."
+                        step.status = StepStatus.COMPLETED
+                        completed += 1
+                        results.append(f"Step {step.id} ({step.description}): {step.result}")
+                        succeeded = True
+                        break
+                    except PermissionError as exc:
+                        step.status = StepStatus.CANCELLED
+                        step.result = str(exc)
+                        results.append(f"Step {step.id} cancelled: {exc}")
+                        final_status = "cancelled"
+                        break
+                    except Exception as exc:
+                        last_err = str(exc)
+                        logger.warning("Step %d attempt %d failed: %s", step.id, attempt + 1, exc)
+                        if attempt < max_retries:
+                            time.sleep(0.3)
+
+                if final_status == "cancelled":
+                    break
+                if not succeeded:
+                    step.status = StepStatus.FAILED
+                    step.result = last_err
+                    results.append(f"Step {step.id} failed: {last_err}")
+                    final_status = "failed"
+                    break
+
+                if on_progress:
+                    on_progress(step)
+        finally:
+            self._active_cancel_event = None
 
         report = TaskExecutionReport(
             goal=plan.goal,

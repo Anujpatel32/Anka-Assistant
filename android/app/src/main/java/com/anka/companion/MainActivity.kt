@@ -309,6 +309,7 @@ fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTo
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var pcControlMode by remember { mutableStateOf(false) }
+    var timedOutPending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -325,6 +326,34 @@ fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTo
                 Text("${item.sender}: ${item.text}", modifier = Modifier.padding(vertical = 4.dp))
             }
         }
+        if (timedOutPending) {
+            OutlinedButton(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        api.fetchCommandResult(device, store)
+                            .onSuccess { (st, result) ->
+                                when (st) {
+                                    "running" -> messages.add(ChatLine("ANKA", "Command is still running..."))
+                                    "done" -> {
+                                        messages.add(ChatLine("ANKA", result.ifBlank { "Command completed." }))
+                                        timedOutPending = false
+                                    }
+                                    else -> {
+                                        messages.add(ChatLine("ANKA", "Command result not found."))
+                                        timedOutPending = false
+                                    }
+                                }
+                            }
+                            .onFailure { messages.add(ChatLine("Error", it.message ?: "Check failed")) }
+                        busy = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Check result") }
+            Spacer(Modifier.height(6.dp))
+        }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = input,
@@ -340,6 +369,7 @@ fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTo
                     val text = input.trim()
                     input = ""
                     messages.add(ChatLine("You", text))
+                    timedOutPending = false
                     busy = true
                     scope.launch {
                         val res = if (pcControlMode) {
@@ -347,7 +377,12 @@ fun PhoneChatTab(device: PairedDeviceConfig, api: AnkaApiClient, store: SecureTo
                         } else {
                             api.sendChat(device, store, text)
                         }
-                        res.onSuccess { messages.add(ChatLine("ANKA", it)) }
+                        res.onSuccess {
+                            messages.add(ChatLine("ANKA", it))
+                            if (pcControlMode && (it.contains("Timed out", ignoreCase = true) || it.contains("still running", ignoreCase = true))) {
+                                timedOutPending = true
+                            }
+                        }
                             .onFailure { messages.add(ChatLine("Error", it.message ?: "Request failed")) }
                         busy = false
                     }
