@@ -74,6 +74,60 @@ def test_stop_phone_plan_during_step1_and_pc_message_never_runs_step2(tmp_path: 
         ctrl.shutdown()
 
 
+def test_idle_stop_followed_by_new_plan_runs_all_steps_and_active_stop_blocks(tmp_path: Path) -> None:
+    ctrl = _make_controller(tmp_path)
+    try:
+        ran_steps: list[int] = []
+        ctrl._tools._tools["list_tasks"].handler = lambda **kw: (ran_steps.append(1), "s1")[1]
+        ctrl._tools._tools["list_reminders"].handler = lambda **kw: (ran_steps.append(2), "s2")[1]
+
+        # Press Stop while idle (no task running)
+        ctrl._on_mobile_control("stop")
+
+        # Next multi-step task must still run all steps
+        done = threading.Event()
+        res_box: dict[str, str] = {}
+        plan1 = TaskPlan(
+            goal="After idle stop",
+            steps=[
+                PlanStep(id=1, description="Step 1", tool_name="list_tasks"),
+                PlanStep(id=2, description="Step 2", tool_name="list_reminders"),
+            ],
+        )
+        ctrl.run_task_plan(
+            plan1,
+            step_args=[{}, {}],
+            origin="approved_phone",
+            on_complete=lambda m: (res_box.setdefault("msg", m), done.set()),
+        )
+        assert done.wait(timeout=3.0)
+        assert ran_steps == [1, 2], f"Expected all steps to run after idle Stop, got {ran_steps} ({res_box})"
+
+        # Now Stop during an active plan must still block remaining steps
+        s1_started = threading.Event()
+        s1_release = threading.Event()
+        s2_ran = threading.Event()
+        ctrl._tools._tools["list_tasks"].handler = lambda **kw: (s1_started.set(), s1_release.wait(timeout=2.0), "s1")[2]
+        ctrl._tools._tools["list_reminders"].handler = lambda **kw: (s2_ran.set(), "s2")[1]
+
+        done2 = threading.Event()
+        plan2 = TaskPlan(
+            goal="Stop mid-plan",
+            steps=[
+                PlanStep(id=1, description="Step 1", tool_name="list_tasks"),
+                PlanStep(id=2, description="Step 2", tool_name="list_reminders"),
+            ],
+        )
+        ctrl.run_task_plan(plan2, step_args=[{}, {}], origin="approved_phone", on_complete=lambda _m: done2.set())
+        assert s1_started.wait(timeout=2.0)
+        ctrl._on_mobile_control("stop")
+        s1_release.set()
+        assert done2.wait(timeout=3.0)
+        assert not s2_ran.is_set(), "Step 2 ran despite Stop during Step 1"
+    finally:
+        ctrl.shutdown()
+
+
 def test_android_timeout_shows_check_result_button_and_handles_running_done_not_found() -> None:
     root = Path(__file__).resolve().parent.parent
     main_kt = (root / "android/app/src/main/java/com/anka/companion/MainActivity.kt").read_text(encoding="utf-8")
