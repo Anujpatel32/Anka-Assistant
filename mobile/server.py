@@ -8,6 +8,7 @@ import logging
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -33,6 +34,7 @@ class MobileBridge:
     on_complete_task: Callable[[int], str] | None = None
     on_add_reminder: Callable[[str, str], str] | None = None
     on_action_history: Callable[[int], list[dict[str, Any]]] | None = None
+    on_command_result: Callable[[str | None], dict[str, Any] | None] | None = None
     file_transfer: FileTransferManager | None = None
 
 
@@ -253,10 +255,23 @@ def create_mobile_app(
             msg = str(exc)
             code = 413 if "exceeds the" in msg else 400
             raise HTTPException(status_code=code, detail=msg)
+        ascii_fallback = (
+            safe_name.encode("ascii", "ignore")
+            .decode("ascii")
+            .replace("\\", "_")
+            .replace('"', "_")
+            .replace("\r", "")
+            .replace("\n", "")
+            .strip()
+            or "download"
+        )
+        encoded_utf8 = quote(safe_name, safe="")
         return Response(
             content=data,
             media_type="application/octet-stream",
-            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}'
+            },
         )
 
     @app.get("/tasks", dependencies=[Depends(_verify_session)])
@@ -307,6 +322,15 @@ def create_mobile_app(
         result = bridge.on_command(cmd)
         text = str(result or "").strip() or "Command completed."
         return {"status": "ok", "command": cmd, "result": text}
+
+    @app.get("/command/result", dependencies=[Depends(_verify_session)])
+    def get_command_result(command_id: str | None = Query(default=None)) -> dict[str, Any]:
+        if bridge.on_command_result is None:
+            raise HTTPException(status_code=501, detail="Command result lookup unavailable")
+        item = bridge.on_command_result(command_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Command not found")
+        return item
 
     @app.post("/chat", dependencies=[Depends(_verify_session)])
     def post_mobile_chat(payload: CommandPayload) -> dict[str, str]:
