@@ -101,7 +101,12 @@ class FileTransferManager:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_BINARY"):
             flags |= os.O_BINARY
-        fd = os.open(str(target), flags, 0o600)
+        try:
+            fd = os.open(str(target), flags, 0o600)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"Invalid filename for filesystem: {exc}") from exc
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)

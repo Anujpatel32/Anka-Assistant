@@ -89,6 +89,7 @@ class AnkaController(QObject):
     _proactive_alert = Signal(str)
     _mobile_command = Signal(str)
     _mobile_control = Signal(str)
+    _pause_ui_requested = Signal(bool)
     _task_plan_started = Signal(str, list)
     _task_step_updated = Signal(int, str)
     _task_plan_finished = Signal(str)
@@ -158,6 +159,7 @@ class AnkaController(QObject):
                 on_complete_task=lambda tid: self._tools.execute("complete_task", origin="approved_phone", todo_id=tid),
                 on_add_reminder=lambda msg, due: self._tools.execute("add_reminder", origin="approved_phone", message=msg, due_at=due),
                 on_action_history=self._get_action_history_for_phone,
+                on_command_result=self.get_phone_command_result,
                 file_transfer=FileTransferManager(lambda: self._cm.config.mobile.file_transfer_folder),
             ),
             pairing_manager=self._pairing_mgr,
@@ -168,7 +170,14 @@ class AnkaController(QObject):
         self._last_external_hwnd: int = 0
         self._request_lock = threading.Lock()
         self._pc_busy = threading.Event()
+        self._phone_busy = threading.Event()
         self._phone_cmd_lock = threading.Lock()
+        self._phone_cmd_state_lock = threading.Lock()
+        self._phone_commands: dict[str, dict] = {}
+        self._last_phone_command_id: str = ""
+        self._task_plan_lock = threading.Lock()
+        self._active_local_cancel: threading.Event | None = None
+        self._active_phone_cancel: threading.Event | None = None
         self._last_request_text: str = ""
         self._last_request_ts: float = 0.0
         self._pending_confirmation: dict | None = None
@@ -244,6 +253,7 @@ class AnkaController(QObject):
         self._proactive_alert.connect(self._on_proactive_alert)
         self._mobile_command.connect(self.handle_mobile_command)
         self._mobile_control.connect(self._on_mobile_control)
+        self._pause_ui_requested.connect(self._apply_pause_ui)
         self._task_plan_started.connect(self.chat.show_task_plan)
         self._task_step_updated.connect(self.chat.update_task_step)
         self._task_plan_finished.connect(self.chat.finish_task_plan)
@@ -347,15 +357,42 @@ class AnkaController(QObject):
             host = "0.0.0.0" if cfg.mobile.bind_lan else "127.0.0.1"
             self._mobile_server.start(host=host, port=cfg.mobile.port)
 
+    def _apply_pause_ui(self, paused: bool) -> None:
+        self.orb.set_paused(paused)
+        self.tray.set_paused(paused)
+        self.chat.append_system_note("Listening paused." if paused else "Listening resumed.")
+
     def toggle_pause(self) -> None:
         paused = not self._voice.is_paused
         self._voice.set_paused(paused)
-        self.orb.set_paused(paused)
-        self.tray.set_paused(paused)
-        self._system_note.emit("Listening paused." if paused else "Listening resumed.")
+        self._pause_ui_requested.emit(paused)
 
-    def interrupt_all(self) -> None:
+    def _ensure_sync_state(self) -> None:
+        if "_phone_busy" not in self.__dict__:
+            self._phone_busy = threading.Event()
+        if "_phone_cmd_state_lock" not in self.__dict__:
+            self._phone_cmd_state_lock = threading.Lock()
+        if "_phone_commands" not in self.__dict__:
+            self._phone_commands = {}
+        if "_last_phone_command_id" not in self.__dict__:
+            self._last_phone_command_id = ""
+        if "_task_plan_lock" not in self.__dict__:
+            self._task_plan_lock = threading.Lock()
+        if "_active_local_cancel" not in self.__dict__:
+            self._active_local_cancel = None
+        if "_active_phone_cancel" not in self.__dict__:
+            self._active_phone_cancel = None
+
+    def interrupt_all(self, cancel_phone: bool = True) -> None:
+        self._ensure_sync_state()
         self._generator.cancel_current()
+        if self._active_local_cancel is not None:
+            self._active_local_cancel.set()
+        if cancel_phone:
+            if getattr(self, "_phone_control_generator", None) is not None:
+                self._phone_control_generator.cancel_current()
+            if self._active_phone_cancel is not None:
+                self._active_phone_cancel.set()
         self._voice.interrupt()
         self._state_changed.emit(OrbState.IDLE)
 
@@ -415,26 +452,56 @@ class AnkaController(QObject):
             ),
         )
 
+    def get_phone_command_result(self, command_id: str | None = None) -> dict | None:
+        self._ensure_sync_state()
+        with self._phone_cmd_state_lock:
+            cid = (command_id or "").strip() or self._last_phone_command_id
+            if not cid or cid not in self._phone_commands:
+                return None
+            return dict(self._phone_commands[cid])
+
     def execute_mobile_command(self, text: str, timeout_seconds: float = 25.0) -> str:
         """Run a PC Control command from the paired phone in its own context and return the real result."""
+        self._ensure_sync_state()
         cleaned = (text or "").strip()
         if not cleaned:
             return "Command cannot be empty."
-        if self._pc_busy.is_set() or not self._phone_cmd_lock.acquire(blocking=False):
+        if self._pc_busy.is_set() or self._phone_busy.is_set() or getattr(self, "_active_task_plan", None) is not None:
             return "ANKA is currently busy with another command. Please try again shortly."
+        if not self._phone_cmd_lock.acquire(blocking=False):
+            return "ANKA is currently busy with another command. Please try again shortly."
+
+        self._phone_busy.set()
+        cmd_id = uuid.uuid4().hex[:10]
+        with self._phone_cmd_state_lock:
+            self._phone_commands[cmd_id] = {
+                "command_id": cmd_id,
+                "command": cleaned,
+                "status": "running",
+                "result": "",
+            }
+            self._last_phone_command_id = cmd_id
 
         done = threading.Event()
         result_box: dict[str, str] = {}
 
         def _on_done(msg: str) -> None:
+            with self._phone_cmd_state_lock:
+                if cmd_id in self._phone_commands:
+                    self._phone_commands[cmd_id]["status"] = "done"
+                    self._phone_commands[cmd_id]["result"] = msg
             result_box["text"] = msg
+            self._phone_busy.clear()
             done.set()
 
         try:
             self.handle_user_message(cleaned, origin="approved_phone", on_complete=_on_done)
             if not done.wait(timeout=timeout_seconds):
-                return "Timed out waiting for response (still running or unknown status)."
+                return f"Timed out waiting for response (command_id={cmd_id}; still running or unknown status)."
             return result_box.get("text", "Command completed.")
+        except Exception:
+            self._phone_busy.clear()
+            raise
         finally:
             self._phone_cmd_lock.release()
 
@@ -464,7 +531,7 @@ class AnkaController(QObject):
                 self._last_request_ts = now
 
         if resolved_origin == "local":
-            self.interrupt_all()
+            self.interrupt_all(cancel_phone=False)
             self.chat.append_user_message(cleaned)
 
         # Handle conversational yes/no confirmation for pending sensitive actions (local PC only)
@@ -494,8 +561,18 @@ class AnkaController(QObject):
             self._state_changed.emit(OrbState.THINKING)
             self._pc_busy.set()
 
+        self._ensure_sync_state()
+        if getattr(self, "_task_engine", None) is not None:
+            self._task_engine._cancel_event.clear()
+        cancel_event = threading.Event()
+        if resolved_origin == "local":
+            self._active_local_cancel = cancel_event
+        else:
+            self._active_phone_cancel = cancel_event
+
         request_id = uuid.uuid4().hex[:8]
         executed_calls: set[tuple[str, str]] = set()
+        handed_off_to_plan = {"active": False}
 
         def _finish(msg: str) -> None:
             if on_complete is not None:
@@ -511,6 +588,9 @@ class AnkaController(QObject):
 
         def _worker() -> None:
             try:
+                if cancel_event.is_set():
+                    _finish("Cancelled by Stop.")
+                    return
                 routed = route_direct_command(cleaned)
                 if routed is not None:
                     args = dict(routed.args)
@@ -523,6 +603,7 @@ class AnkaController(QObject):
                         executed_calls=executed_calls,
                         origin=resolved_origin,
                         on_complete=on_complete,
+                        cancel_event=cancel_event,
                     )
                     return
 
@@ -568,13 +649,29 @@ class AnkaController(QObject):
                     on_chunk=_on_chunk,
                     extra_context="\n\n".join(extra_parts),
                 )
+                if cancel_event.is_set():
+                    _finish("Cancelled by Stop.")
+                    return
                 plan_match = _TASK_PLAN_RE.search(reply)
                 if plan_match:
-                    self._dispatch_task_plan_json(plan_match.group(1).strip(), origin=resolved_origin, on_complete=on_complete)
+                    handed_off_to_plan["active"] = True
+                    self._dispatch_task_plan_json(
+                        plan_match.group(1).strip(),
+                        origin=resolved_origin,
+                        on_complete=on_complete,
+                        cancel_event=cancel_event,
+                    )
                     return
                 all_calls = re.findall(r"\[?\[TOOL_CALL\]\]?\s*(\{.*?\})\s*(?:\[?\[/TOOL_CALL\]?\]?|$)", reply, re.DOTALL)
                 if len(all_calls) > 1:
-                    self._dispatch_multi_tool_calls(cleaned, all_calls, origin=resolved_origin, on_complete=on_complete)
+                    handed_off_to_plan["active"] = True
+                    self._dispatch_multi_tool_calls(
+                        cleaned,
+                        all_calls,
+                        origin=resolved_origin,
+                        on_complete=on_complete,
+                        cancel_event=cancel_event,
+                    )
                     return
                 match = _TOOL_CALL_RE.search(reply)
                 if match:
@@ -584,6 +681,7 @@ class AnkaController(QObject):
                         executed_calls=executed_calls,
                         origin=resolved_origin,
                         on_complete=on_complete,
+                        cancel_event=cancel_event,
                     )
                     return
                 if on_complete is None and buffered and not streaming_to_ui["active"]:
@@ -599,7 +697,7 @@ class AnkaController(QObject):
                 logger.exception("Unexpected AI error")
                 _fail(f"Unexpected error: {exc}")
             finally:
-                if resolved_origin == "local":
+                if resolved_origin == "local" and not handed_off_to_plan["active"]:
                     self._pc_busy.clear()
 
         threading.Thread(target=_worker, name=f"ANKA-AI-{request_id}", daemon=True).start()
@@ -613,6 +711,7 @@ class AnkaController(QObject):
         executed_calls: set[tuple[str, str]] | None = None,
         origin: str = "remote",
         on_complete: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
 
@@ -627,6 +726,10 @@ class AnkaController(QObject):
                 on_complete(f"Error: {msg}")
             else:
                 self._stream_error.emit(msg)
+
+        if cancel_event is not None and cancel_event.is_set():
+            _finish("Cancelled by Stop.")
+            return
 
         if executed_calls is None:
             executed_calls = set()
@@ -707,6 +810,9 @@ class AnkaController(QObject):
             ):
                 if on_complete is None:
                     self._state_changed.emit(OrbState.THINKING)
+                if cancel_event is not None and cancel_event.is_set():
+                    _finish("Cancelled by Stop.")
+                    return
                 follow_up = gen.generate_stream(
                     user_text=(
                         f"Tool '{tool_name}' returned:\n{res_text[:2500]}\n"
@@ -715,6 +821,9 @@ class AnkaController(QObject):
                     on_chunk=(lambda _c: None) if on_complete is not None else (lambda c: self._stream_chunk.emit(c)),
                     extra_context=f"Available PC tools:\n{self._tool_docs}\nOnly emit [[TOOL_CALL]] if a different follow-up action is strictly needed.",
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    _finish("Cancelled by Stop.")
+                    return
                 m2 = _TOOL_CALL_RE.search(follow_up)
                 if m2:
                     self._execute_tool_call(
@@ -724,6 +833,7 @@ class AnkaController(QObject):
                         executed_calls=executed_calls,
                         origin=resolved_origin,
                         on_complete=on_complete,
+                        cancel_event=cancel_event,
                     )
                     return
                 _finish(follow_up)
@@ -806,6 +916,7 @@ class AnkaController(QObject):
         executed_calls: set[tuple[str, str]] | None = None,
         origin: str = "remote",
         on_complete: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         try:
             payload = _parse_tool_json(raw_json)
@@ -821,6 +932,7 @@ class AnkaController(QObject):
                 executed_calls=executed_calls,
                 origin=origin,
                 on_complete=on_complete,
+                cancel_event=cancel_event,
             )
         except Exception as exc:
             if on_complete is not None:
@@ -855,6 +967,7 @@ class AnkaController(QObject):
         raw_json: str,
         origin: str = "remote",
         on_complete: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         try:
             payload = _parse_tool_json(raw_json)
@@ -872,14 +985,24 @@ class AnkaController(QObject):
                 step_args.append(dict(args))
             if not steps:
                 msg = "Task plan had no executable steps."
+                if origin == "local":
+                    self._pc_busy.clear()
                 if on_complete is not None:
                     on_complete(f"Error: {msg}")
                 else:
                     self._stream_error.emit(msg)
                 return
-            self.run_task_plan(TaskPlan(goal=goal, steps=steps), step_args=step_args, origin=origin, on_complete=on_complete)
+            self.run_task_plan(
+                TaskPlan(goal=goal, steps=steps),
+                step_args=step_args,
+                origin=origin,
+                on_complete=on_complete,
+                cancel_event=cancel_event,
+            )
         except Exception as exc:
             msg = f"Failed to parse task plan: {exc}"
+            if origin == "local":
+                self._pc_busy.clear()
             if on_complete is not None:
                 on_complete(f"Error: {msg}")
             else:
@@ -891,6 +1014,7 @@ class AnkaController(QObject):
         raw_calls: list[str],
         origin: str = "remote",
         on_complete: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         try:
             steps: list[PlanStep] = []
@@ -901,9 +1025,17 @@ class AnkaController(QObject):
                 args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
                 steps.append(PlanStep(id=idx, description=f"Run {tname}", tool_name=tname))
                 step_args.append(dict(args))
-            self.run_task_plan(TaskPlan(goal=goal[:60], steps=steps), step_args=step_args, origin=origin, on_complete=on_complete)
+            self.run_task_plan(
+                TaskPlan(goal=goal[:60], steps=steps),
+                step_args=step_args,
+                origin=origin,
+                on_complete=on_complete,
+                cancel_event=cancel_event,
+            )
         except Exception as exc:
             msg = f"Failed to parse multi-step tools: {exc}"
+            if origin == "local":
+                self._pc_busy.clear()
             if on_complete is not None:
                 on_complete(f"Error: {msg}")
             else:
@@ -915,9 +1047,36 @@ class AnkaController(QObject):
         step_args: list[dict] | None = None,
         origin: str = "local",
         on_complete: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Display all planned steps before execution, track progress, and allow Stop."""
+        self._ensure_sync_state()
         resolved_origin = origin if origin in ("local", "approved_phone") else "remote"
+        task_engine = getattr(self, "_task_engine", None)
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            task_engine is not None and task_engine._cancel_event.is_set()
+        ):
+            if resolved_origin == "local":
+                self._pc_busy.clear()
+            msg = f"Task '{plan.goal}' cancelled (0/{len(plan.steps)} steps)."
+            if on_complete is not None:
+                on_complete(msg)
+            else:
+                self._stream_finished.emit(msg)
+            return
+
+        if not self._task_plan_lock.acquire(blocking=False):
+            if resolved_origin == "local":
+                self._pc_busy.clear()
+            busy_msg = "Another multi-step task is already running. Please wait for it to finish or stop it first."
+            if on_complete is not None:
+                on_complete(busy_msg)
+            else:
+                self._stream_error.emit(busy_msg)
+            return
+
+        if resolved_origin == "local":
+            self._pc_busy.set()
         if on_complete is None:
             self._task_plan_started.emit(plan.goal, [s.description for s in plan.steps])
             self._state_changed.emit(OrbState.EXECUTING)
@@ -950,8 +1109,17 @@ class AnkaController(QObject):
                     self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
             finally:
                 self._active_task_plan = None
+                if resolved_origin == "local":
+                    self._pc_busy.clear()
+                self._task_plan_lock.release()
 
-        threading.Thread(target=_worker, name="ANKA-TaskPlan", daemon=True).start()
+        try:
+            threading.Thread(target=_worker, name="ANKA-TaskPlan", daemon=True).start()
+        except Exception:
+            if resolved_origin == "local":
+                self._pc_busy.clear()
+            self._task_plan_lock.release()
+            raise
 
     def _get_action_history_for_phone(self, limit: int = 30) -> list[dict]:
         return [

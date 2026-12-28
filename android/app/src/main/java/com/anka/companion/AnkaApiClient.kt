@@ -510,7 +510,7 @@ class AnkaApiClient {
             if (bytes.size.toLong() > maxBytes) {
                 throw IllegalArgumentException("File exceeds the 100 MB limit.")
             }
-            val encodedName = URLEncoder.encode(filename, "UTF-8")
+            val encodedName = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
             val raw = executeAuthed(dev, store) { tok ->
                 Request.Builder()
                     .url("${dev.baseUrl}/files/upload?name=$encodedName")
@@ -531,7 +531,7 @@ class AnkaApiClient {
         filename: String,
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
-            val encodedName = URLEncoder.encode(filename, "UTF-8")
+            val encodedName = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
             val tok = obtainSessionSync(dev, store)
             val req = Request.Builder()
                 .url("${dev.baseUrl}/files/download?name=$encodedName")
@@ -550,6 +550,30 @@ class AnkaApiClient {
                 }
                 data
             }
+        }
+    }
+
+    suspend fun fetchCommandResult(
+        dev: PairedDeviceConfig,
+        store: SecureTokenStore,
+        commandId: String? = null,
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val q = if (!commandId.isNullOrBlank()) {
+                "?command_id=${URLEncoder.encode(commandId, "UTF-8").replace("+", "%20")}"
+            } else {
+                ""
+            }
+            val raw = executeAuthed(dev, store) { tok ->
+                Request.Builder()
+                    .url("${dev.baseUrl}/command/result$q")
+                    .header("Authorization", "Bearer $tok")
+                    .header("X-Device-Id", dev.deviceId)
+                    .get()
+                    .build()
+            }
+            val obj = JSONObject(raw)
+            obj.optString("status", "unknown") to obj.optString("result", "")
         }
     }
 
