@@ -45,7 +45,7 @@ from security.audit import ActionHistoryStore
 from security.credentials import CredentialStore
 from security.permissions import ActionRequest, PermissionManager, RiskLevel
 from security.voice_permission import VoicePermissionVerifier
-from tasks.engine import PlanStep, TaskEngine, TaskPlan
+from tasks.engine import PlanStep, StepStatus, TaskEngine, TaskPlan
 from tasks.productivity import ProductivityStore
 from tasks.registry import register_phase7_tools
 from voice.pipeline import VoicePipeline
@@ -144,11 +144,12 @@ class AnkaController(QObject):
         )
         self._context_mgr = ContextManager(self._cm)
         self._pairing_mgr = DevicePairingManager()
+        self._active_task_plan: TaskPlan | None = None
         self._mobile_server = MobileServerManager(
             bridge=MobileBridge(
                 on_command=self.execute_mobile_command,
-                on_control=self._mobile_control.emit,
-                get_status=lambda: {"state": self.orb.state.value},
+                on_control=self._on_mobile_control,
+                get_status=self._get_mobile_status,
                 on_mobile_chat=self.handle_phone_chat,
                 on_list_tasks=lambda: self._tools.execute("list_tasks", origin="approved_phone"),
                 on_list_reminders=lambda: self._tools.execute("list_reminders", origin="approved_phone"),
@@ -919,40 +920,64 @@ class AnkaController(QObject):
             self._state_changed.emit(OrbState.EXECUTING)
 
         def _worker() -> None:
-            def _on_prog(step: PlanStep) -> None:
-                if on_complete is None:
-                    self._task_step_updated.emit(step.id - 1, step.status.value)
+            self._active_task_plan = plan
+            try:
+                def _on_prog(step: PlanStep) -> None:
+                    if on_complete is None:
+                        self._task_step_updated.emit(step.id - 1, step.status.value)
 
-            report = self._task_engine.execute_plan(
-                plan,
-                step_args=step_args,
-                on_progress=_on_prog,
-                origin=resolved_origin,
-            )
-            if on_complete is None:
-                self._task_plan_finished.emit(report.status)
-            summary = f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps)."
-            if report.step_results:
-                summary += "\n" + "\n".join(report.step_results)
-            if on_complete is not None:
-                on_complete(summary)
-            elif report.status == "cancelled" and resolved_origin != "local":
-                self._stream_finished.emit(
-                    f"Task '{report.goal}' was cancelled: remote phone commands cannot run actions that require local PC confirmation."
+                report = self._task_engine.execute_plan(
+                    plan,
+                    step_args=step_args,
+                    on_progress=_on_prog,
+                    origin=resolved_origin,
                 )
-            else:
-                self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
+                if on_complete is None:
+                    self._task_plan_finished.emit(report.status)
+                summary = f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps)."
+                if report.step_results:
+                    summary += "\n" + "\n".join(report.step_results)
+                if on_complete is not None:
+                    on_complete(summary)
+                elif report.status == "cancelled" and resolved_origin != "local":
+                    self._stream_finished.emit(
+                        f"Task '{report.goal}' was cancelled: remote phone commands cannot run actions that require local PC confirmation."
+                    )
+                else:
+                    self._stream_finished.emit(f"Task '{report.goal}' {report.status} ({report.completed_steps}/{report.total_steps} steps).")
+            finally:
+                self._active_task_plan = None
 
         threading.Thread(target=_worker, name="ANKA-TaskPlan", daemon=True).start()
 
-    def _on_mobile_control(self, action: str) -> None:
+    def _get_mobile_status(self) -> dict:
+        active = getattr(self, "_active_task_plan", None)
+        return {
+            "state": self.orb.state.value,
+            "task_running": active is not None,
+            "active_task_goal": active.goal if active is not None else "",
+        }
+
+    def _on_mobile_control(self, action: str) -> dict:
         if action == "pause" and not self._voice.is_paused:
             self.toggle_pause()
-        elif action == "resume" and self._voice.is_paused:
+            return {"message": "Listening paused.", "completed_steps": []}
+        if action == "resume" and self._voice.is_paused:
             self.toggle_pause()
-        elif action == "stop":
-            self.interrupt_all()
+            return {"message": "Listening resumed.", "completed_steps": []}
+        if action == "stop":
             self._task_engine.cancel()
+            self.interrupt_all()
+            active = getattr(self, "_active_task_plan", None)
+            if active is None:
+                return {"message": "Stopped. No multi-step task was running.", "completed_steps": []}
+            done = [f"Step {s.id}: {s.description}" for s in active.steps if s.status == StepStatus.COMPLETED]
+            if done:
+                msg = f"Stopped task '{active.goal}'. Already completed: " + "; ".join(done)
+            else:
+                msg = f"Stopped task '{active.goal}'. No steps had completed yet."
+            return {"message": msg, "completed_steps": done}
+        return {"message": f"Control '{action}' applied.", "completed_steps": []}
 
     def shutdown(self) -> None:
         self._mobile_server.stop()

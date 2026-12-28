@@ -22,6 +22,8 @@ data class SystemStatus(
     val state: String,
     val deviceName: String,
     val allowlistedControls: List<String>,
+    val taskRunning: Boolean = false,
+    val activeTaskGoal: String = "",
     val cpuPercent: Double = 0.0,
     val ramPercent: Double = 0.0,
     val ramUsedGb: Double = 0.0,
@@ -207,6 +209,8 @@ class AnkaApiClient {
                     state = obj.optString("state", "idle"),
                     deviceName = obj.optString("device_name", ""),
                     allowlistedControls = ctrls,
+                    taskRunning = obj.optBoolean("task_running", false),
+                    activeTaskGoal = obj.optString("active_task_goal", ""),
                     cpuPercent = obj.optDouble("cpu_percent", 0.0),
                     ramPercent = obj.optDouble("ram_percent", 0.0),
                     ramUsedGb = obj.optDouble("ram_used_gb", 0.0),
@@ -355,7 +359,7 @@ class AnkaApiClient {
         withContext(Dispatchers.IO) {
             runCatching {
                 val body = JSONObject().put("action", action.trim().lowercase()).toString()
-                executeAuthed(dev, store) { tok ->
+                val raw = executeAuthed(dev, store) { tok ->
                     Request.Builder()
                         .url("${dev.baseUrl}/control")
                         .header("Authorization", "Bearer $tok")
@@ -363,7 +367,7 @@ class AnkaApiClient {
                         .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
                 }
-                "Control '$action' sent."
+                JSONObject(raw).optString("message", "").ifBlank { "Control '$action' sent." }
             }
         }
 

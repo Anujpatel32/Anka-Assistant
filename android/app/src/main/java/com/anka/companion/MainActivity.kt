@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -238,7 +239,18 @@ fun MainTabsScreen(
     onUnpair: () -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    var taskRunning by remember { mutableStateOf(false) }
+    var activeGoal by remember { mutableStateOf("") }
+    var stopFeedback by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
     val tabs = listOf("Chat", "Tasks", "Volume", "Status")
+
+    LaunchedEffect(selectedTab) {
+        api.fetchSystemStatus(device, tokenStore).onSuccess { st ->
+            taskRunning = st.taskRunning
+            activeGoal = st.activeTaskGoal
+        }
+    }
 
     Scaffold(
         bottomBar = {
@@ -255,6 +267,29 @@ fun MainTabsScreen(
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(14.dp)) {
+            if (taskRunning) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            api.sendControl(device, tokenStore, "stop")
+                                .onSuccess { msg -> stopFeedback = msg; taskRunning = false }
+                                .onFailure { stopFeedback = it.message ?: "Stop failed" }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD9303E)),
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) {
+                    Text(
+                        if (activeGoal.isNotBlank()) "STOP TASK: $activeGoal" else "STOP RUNNING TASK",
+                        color = Color.White,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (stopFeedback.isNotEmpty()) {
+                Text(stopFeedback, color = Color(0xFFFFB86C))
+                Spacer(Modifier.height(6.dp))
+            }
             when (selectedTab) {
                 0 -> PhoneChatTab(device, api, tokenStore)
                 1 -> TasksRemindersTab(device, api, tokenStore)
@@ -464,8 +499,21 @@ fun StatusTab(
             }
         }
         Button(onClick = { scope.launch { refresh() } }, modifier = Modifier.fillMaxWidth()) { Text("Refresh Status") }
+        Button(
+            onClick = {
+                scope.launch {
+                    api.sendControl(device, store, "stop")
+                        .onSuccess { controlMsg = it; refresh() }
+                        .onFailure { controlMsg = it.message ?: "Stop failed" }
+                }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD9303E)),
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+        ) {
+            Text("STOP RUNNING TASK", color = Color.White)
+        }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("pause", "resume", "stop").forEach { act ->
+            listOf("pause", "resume").forEach { act ->
                 OutlinedButton(modifier = Modifier.weight(1f), onClick = {
                     scope.launch { api.sendControl(device, store, act).onSuccess { controlMsg = it } }
                 }) { Text(act.replaceFirstChar { it.uppercase() }) }
