@@ -421,6 +421,7 @@ fun StatusTab(
 ) {
     val context = LocalContext.current
     var statusLabel by remember { mutableStateOf("Checking...") }
+    var sysStatus by remember { mutableStateOf<SystemStatus?>(null) }
     var alertsEnabled by remember { mutableStateOf(store.isAlertsEnabled()) }
     var controlMsg by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
@@ -433,16 +434,35 @@ fun StatusTab(
 
     suspend fun refresh() {
         api.fetchSystemStatus(device, store)
-            .onSuccess { st -> statusLabel = "Connected: ${st.status} (${st.state})" }
+            .onSuccess { st ->
+                sysStatus = st
+                statusLabel = "Connected: ${st.status} (${st.state})"
+            }
             .onFailure { statusLabel = it.message ?: "Offline / Removed" }
     }
 
     LaunchedEffect(Unit) { refresh() }
 
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Connection Status", style = MaterialTheme.typography.titleMedium)
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("PC Status", style = MaterialTheme.typography.titleMedium)
         Text(statusLabel)
         Text("6-digit key code: ${device.verificationCode}")
+        sysStatus?.let { st ->
+            Text("CPU: ${st.cpuPercent}% | RAM: ${st.ramPercent}% (${st.ramUsedGb}/${st.ramTotalGb} GB)")
+            Text("Disk: ${st.diskPercent}% used (${st.diskFreeGb} GB free)")
+            val batStr = if (st.batteryPercent != null) {
+                "${st.batteryPercent}% (${if (st.batteryPlugged == true) "Plugged" else "Battery"})"
+            } else {
+                "N/A"
+            }
+            Text("Battery: $batStr")
+            if (st.topApps.isNotEmpty()) {
+                Text("Top Apps:", style = MaterialTheme.typography.labelLarge)
+                st.topApps.forEach { app ->
+                    Text("- ${app.name}: ${app.ramMb} MB RAM, ${app.cpuPercent}% CPU")
+                }
+            }
+        }
         Button(onClick = { scope.launch { refresh() } }, modifier = Modifier.fillMaxWidth()) { Text("Refresh Status") }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf("pause", "resume", "stop").forEach { act ->
